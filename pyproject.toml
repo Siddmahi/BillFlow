@@ -1,0 +1,15 @@
+[project]
+name = "billflow"
+version = "0.1.0"
+description = "Synthetic fund-billing lakehouse on Databricks, built to learn and interview"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyarrow>=15", "ruff>=0.5"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

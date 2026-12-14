@@ -1,0 +1,29 @@
+# Declarative Automation Bundle (formerly Databricks Asset Bundles). Topics: D8, D9.
+# databricks bundle validate -t dev && databricks bundle deploy -t dev
+bundle:
+  name: billflow
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Unity Catalog catalog for this environment
+    default: billflow_dev
+
+targets:
+  dev:
+    mode: development        # prefixes resources with [dev <you>], pauses schedules
+    default: true
+    workspace:
+      host: https://<your-workspace>.cloud.databricks.com
+  prod:
+    mode: production
+    variables:
+      catalog: billflow_prod
+    workspace:
+      host: https://<your-workspace>.cloud.databricks.com
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    # Production jobs run as a service principal, never as a person (D3). Added in step 13.
+    # run_as:
+    #   service_principal_name: <sp-application-id>

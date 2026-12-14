@@ -1,0 +1,39 @@
+# Bronze ingestion job: one task per source, running in parallel (D6).
+resources:
+  jobs:
+    billflow_bronze:
+      name: billflow_bronze
+      max_concurrent_runs: 1          # two overlapping runs on one checkpoint is a bug, not a speed-up
+      tasks:
+        - task_key: bronze_fundhouse
+          environment_key: default
+          max_retries: 2              # safe because the stream is idempotent (A10, A11)
+          min_retry_interval_millis: 60000
+          spark_python_task:
+            python_file: ../src/billflow/bronze/ingest.py
+            parameters: ["--catalog", "${var.catalog}", "--source", "fundhouse"]
+        - task_key: bronze_orders
+          environment_key: default
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          spark_python_task:
+            python_file: ../src/billflow/bronze/ingest.py
+            parameters: ["--catalog", "${var.catalog}", "--source", "orders"]
+        - task_key: bronze_positions
+          environment_key: default
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          spark_python_task:
+            python_file: ../src/billflow/bronze/ingest.py
+            parameters: ["--catalog", "${var.catalog}", "--source", "positions"]
+        - task_key: bronze_legacy_extract
+          environment_key: default
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          spark_python_task:
+            python_file: ../src/billflow/bronze/ingest.py
+            parameters: ["--catalog", "${var.catalog}", "--source", "legacy_extract"]
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"   # serverless environment; check the current version in the docs
