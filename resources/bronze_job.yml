@@ -11,28 +11,28 @@ resources:
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
-            parameters: ["--catalog", "${var.catalog}", "--source", "fundhouse"]
+            parameters: ["--catalog", "${var.catalog}", "--source", "fundhouse", "--src-path", "${workspace.file_path}/src"]
         - task_key: bronze_orders
           environment_key: default
           max_retries: 2
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
-            parameters: ["--catalog", "${var.catalog}", "--source", "orders"]
+            parameters: ["--catalog", "${var.catalog}", "--source", "orders", "--src-path", "${workspace.file_path}/src"]
         - task_key: bronze_positions
           environment_key: default
           max_retries: 2
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
-            parameters: ["--catalog", "${var.catalog}", "--source", "positions"]
+            parameters: ["--catalog", "${var.catalog}", "--source", "positions", "--src-path", "${workspace.file_path}/src"]
         - task_key: bronze_legacy_extract
           environment_key: default
           max_retries: 2
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
-            parameters: ["--catalog", "${var.catalog}", "--source", "legacy_extract"]
+            parameters: ["--catalog", "${var.catalog}", "--source", "legacy_extract", "--src-path", "${workspace.file_path}/src"]
       environments:
         - environment_key: default
           spec:

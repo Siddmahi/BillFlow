@@ -15,10 +15,21 @@ import argparse
 import sys
 from pathlib import Path
 
-# Lets this file run as a Databricks python-file task without installing a wheel.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from billflow.sources import Source, get_source
+# Databricks runs python-file tasks with exec(), so __file__ is NOT defined there.
+# The job passes --src-path (the bundle's synced src folder) and we add it to sys.path
+# before importing our package. Locally, __file__ exists and the fallback is used.
+# The standard long-term fix is packaging a wheel (see build order step 11).
+def _bootstrap_path(argv: list[str]) -> None:
+    if "--src-path" in argv:
+        sys.path.insert(0, argv[argv.index("--src-path") + 1])
+    elif "__file__" in globals():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+
+_bootstrap_path(sys.argv)
+
+from billflow.sources import Source, get_source  # noqa: E402
 
 
 def paths(catalog: str, source: Source) -> dict:
@@ -84,6 +95,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--catalog", required=True)
     ap.add_argument("--source", required=True)
+    ap.add_argument("--src-path", help="folder containing the billflow package (set by the job)")
     a = ap.parse_args(argv)
     from pyspark.sql import SparkSession
 
