@@ -29,7 +29,7 @@ def _bootstrap_path(argv: list[str]) -> None:
 
 _bootstrap_path(sys.argv)
 
-from billflow.sources import Source, get_source  # noqa: E402
+from billflow.sources import Source, get_source
 
 
 def paths(catalog: str, source: Source) -> dict:
