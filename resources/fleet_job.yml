@@ -1,0 +1,98 @@
+# Fleet job: ingest and control for MANY feeds, driven by the registry (topics D6, C9).
+#
+#   plan --> ingest_small (for_each, wide) --\
+#        --> ingest_large (for_each, narrow) -+--> control_small / control_large (for_each) --> landing_scan
+#
+# Nothing here names a feed. The plan task reads the registry and publishes two lists; adding feed 51
+# is a registry change, never a job change. Run it with the demo feeds first, then widen:
+#   databricks bundle run billflow_fleet -t dev                       (feeds = demo, the default)
+#   databricks bundle run billflow_fleet -t dev --params feeds=all    (every registered feed)
+#
+# The demo job (bronze_job.yml) stays as the simple, explicit version to learn from.
+resources:
+  jobs:
+    billflow_fleet:
+      name: billflow_fleet
+      max_concurrent_runs: 1            # two runs on one checkpoint would be a bug, not a speed-up
+      parameters:
+        - name: feeds
+          default: demo                 # demo | all | comma list
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"    # serverless environment; check the current version in the docs
+      tasks:
+        - task_key: plan
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/billflow/control/plan.py
+            parameters: ["--feeds", "{{job.parameters.feeds}}", "--src-path", "${workspace.file_path}/src"]
+
+        # Small feeds: wide fan-out. One iteration = one feed = one checkpoint = one stream.
+        - task_key: ingest_small
+          depends_on: [{task_key: plan}]
+          for_each_task:
+            inputs: "{{tasks.plan.values.small}}"
+            concurrency: 10
+            task:
+              task_key: ingest_small_iter
+              environment_key: default
+              max_retries: 1            # safe: the stream is idempotent
+              min_retry_interval_millis: 60000
+              spark_python_task:
+                python_file: ../src/billflow/bronze/ingest.py
+                parameters: ["--catalog", "${var.catalog}", "--source", "{{input}}", "--src-path", "${workspace.file_path}/src"]
+
+        # Large feeds: narrow fan-out, so a few multi-GB files do not compete for the same resources.
+        - task_key: ingest_large
+          depends_on: [{task_key: plan}]
+          for_each_task:
+            inputs: "{{tasks.plan.values.large}}"
+            concurrency: 3
+            task:
+              task_key: ingest_large_iter
+              environment_key: default
+              max_retries: 1
+              min_retry_interval_millis: 60000
+              spark_python_task:
+                python_file: ../src/billflow/bronze/ingest.py
+                parameters: ["--catalog", "${var.catalog}", "--source", "{{input}}", "--src-path", "${workspace.file_path}/src"]
+
+        # Control runs even if an ingest iteration failed (ALL_DONE): hold-and-alert means one bad feed
+        # never stops the verdict on the others. Each iteration only APPENDS, so parallel runs are safe.
+        - task_key: control_small
+          depends_on: [{task_key: ingest_small}, {task_key: ingest_large}]
+          run_if: ALL_DONE
+          for_each_task:
+            inputs: "{{tasks.plan.values.small}}"
+            concurrency: 10
+            task:
+              task_key: control_small_iter
+              environment_key: default
+              spark_python_task:
+                python_file: ../src/billflow/control/run_control.py
+                parameters: ["--catalog", "${var.catalog}", "--only", "{{input}}", "--settle-seconds", "300",
+                             "--src-path", "${workspace.file_path}/src"]
+
+        - task_key: control_large
+          depends_on: [{task_key: ingest_small}, {task_key: ingest_large}]
+          run_if: ALL_DONE
+          for_each_task:
+            inputs: "{{tasks.plan.values.large}}"
+            concurrency: 3
+            task:
+              task_key: control_large_iter
+              environment_key: default
+              spark_python_task:
+                python_file: ../src/billflow/control/run_control.py
+                parameters: ["--catalog", "${var.catalog}", "--only", "{{input}}", "--settle-seconds", "300",
+                             "--src-path", "${workspace.file_path}/src"]
+
+        # Once per run: folders and files no registry entry owns. Cannot be a per-feed check.
+        - task_key: landing_scan
+          depends_on: [{task_key: control_small}, {task_key: control_large}]
+          run_if: ALL_DONE
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/billflow/control/run_control.py
+            parameters: ["--catalog", "${var.catalog}", "--unregistered-only", "--src-path", "${workspace.file_path}/src"]

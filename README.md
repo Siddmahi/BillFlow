@@ -110,3 +110,10 @@ Exercises (write down what you expect before you run each):
 9. Copy an existing fundhouse file (and its `.ctl`) into the NEXT day's folder under a new name. Predict the status (hint: same bytes, different business date).
 10. Change one character of an already-processed file without changing its length, preserve its timestamp, rerun the job, then run it with `--verify-all`. Which run notices, and what does that tell you about metadata checks?
 11. Run `release.py` on a held file with and without `--reason`. Then read that delivery's full history from `ops.file_events`.
+
+## Ingestion docs
+
+- [STEP4_FILE_CONTROL.md](docs/STEP4_FILE_CONTROL.md): file control design and 18 scenarios
+- [STEP4B_FEED_REGISTRY.md](docs/STEP4B_FEED_REGISTRY.md): registry, completeness modes, families
+- [STEP4C_LARGE_FILES_AND_FLEET.md](docs/STEP4C_LARGE_FILES_AND_FLEET.md): Spark inspector, fan-out job, settle window
+- [INGESTION_STUDY_GUIDE.md](docs/INGESTION_STUDY_GUIDE.md): interview study guide with gap audit

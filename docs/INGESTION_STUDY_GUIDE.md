@@ -152,7 +152,7 @@ Principles you can state without any code:
 - Tune bronze reads with file-size-aware partitioning; check small-files problems for feeds that deliver many MB-sized files (the CT tables).
 - Orchestrate with a plan task plus `for_each_task`, with separate concurrency for small and large feeds.
 
-**Honest status:** the Spark inspector is designed and the pure verdict function is shared, but not yet built (section 7).
+**Status:** the Spark inspector is built and parity-tested against the local one on small generated files (see [STEP4C](STEP4C_LARGE_FILES_AND_FLEET.md)). Real multi-GB timing is not measured.
 
 ---
 
@@ -162,16 +162,16 @@ Audit against your real feed profiles, done 2026-12-16:
 
 | Area | Status |
 | --- | --- |
-| Duplicate, overwrite, partial, late control, count mismatch, schema, missing, anomaly, date, CT sequence, unknown feed, concurrency, manual release | Built and tested locally (41 tests) |
-| Multi-GB inspection in Spark (counts, hashing) | **Designed, not built.** Local inspector reads in Python: fine for MB feeds, wrong for 3 to 5 GB files |
-| Job orchestration for 50+ feeds (plan task + for_each) | **Not built.** Bronze job has 4 demo feeds |
-| "File still being written" for large files | Relies on the sender's rename-when-done convention and atomic S3 PUT. **No stability-window check** (size unchanged for N minutes) for feeds with no control evidence. Worth adding for volume feeds |
-| Full run on Databricks after the registry change | **Not yet run.** Spark/Delta/Auto Loader paths are not exercised by local tests |
+| Duplicate, overwrite, partial, late control, count mismatch, schema, missing, anomaly, date, CT sequence, unknown feed, concurrency, manual release | Built and tested locally (54 tests) |
+| Multi-GB inspection in Spark (counts, hashing) | **Built** (single-pass aggregates, streamed hash) and parity-tested locally. **Not measured** on real 3 to 5 GB files or on Databricks |
+| Job orchestration for 50+ feeds (plan + for_each) | **Built** (`resources/fleet_job.yml`, `plan.py`); parses locally, **not yet validated or run on Databricks** |
+| "File still being written" | Settle window built (`--settle-seconds`), plus rename-when-done and sidecar/footer verification. Still no protection if a sender rewrites a file slowly in place after the quiet period: the hash and overwrite checks catch that |
+| Full run on Databricks after the registry change | **Not yet run.** Auto Loader and Delta writes are not exercised by local tests (local Spark covers the state tables only) |
 | Gate in silver (reads only released versions) | Defined, **Step 5** builds it |
 | CT row semantics (insert/update/delete operation column, replay ordering) | Silver concern, Step 5/6 |
 | Control files are not signed; calendar ignores holidays; anomaly thresholds need tuning | Known limits |
 
-Verdict: the ingestion *design* covers the real patterns you described. The *implementation* is complete for the small and medium feeds and verified locally; it is not yet complete for multi-GB feeds or proven on Databricks. Do not tell an interviewer it is production-ready; tell them exactly this table.
+Verdict: the ingestion *design* and code now cover the real patterns you described, verified on local Spark with small data. What is missing is proof at scale and on Databricks. Do not tell an interviewer it is production-ready; tell them exactly this table.
 
 ---
 

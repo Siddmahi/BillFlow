@@ -48,6 +48,7 @@ class KnownState:
         self.by_delivery: dict[str, list[dict]] = defaultdict(list)
         self.by_hash: dict[tuple, list[dict]] = defaultdict(list)
         self.arrived: dict[str, set[date]] = defaultdict(set)
+        self.settling: list[dict] = []   # files skipped this run because they were modified too recently
         for r in sorted(rows, key=lambda r: (r["first_seen_ts"], r["delivery_id"])):
             self.add(r)
 
@@ -231,7 +232,8 @@ def reconcile(known: KnownState, contracts: dict[str, Contract], now, run_id) ->
 def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contract] | None = None,
                      now: datetime | None = None, run_id: str = "local",
                      calendar_from: date | None = None, calendar_to: date | None = None,
-                     verify_all: bool = False, only: set[str] | None = None, inspector=None):
+                     verify_all: bool = False, only: set[str] | None = None, inspector=None,
+                     settle_seconds: int = 0):
     """Returns (events, missing). Persist only events with changed=True.
 
     Default mode skips settled files whose size and modification time are unchanged. That is a
@@ -253,6 +255,15 @@ def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contrac
             if not verify_all and any(r["status"] in TERMINAL and r["size_bytes"] == st.st_size
                                       and r["modified_epoch_ms"] == mtime_ms for r in prior_rows):
                 continue  # settled and metadata unchanged: no re-read, no re-hash
+            if settle_seconds and 0 <= now.timestamp() * 1000 - mtime_ms < settle_seconds * 1000:
+                # Still being written, or just finished: do not hash or judge a moving target.
+                # NO event is written (a fake version row would linger in ops.file_state forever, because
+                # state is keyed by content hash). It is remembered in memory, counts as ARRIVED so the
+                # calendar does not call it missing, and is picked up on a later run once it is stable.
+                known.arrived[c.source].add(business_date_from_path(path))
+                known.settling.append({"delivery_id": did, "age_s": int(now.timestamp() - mtime_ms / 1000),
+                                       "settle_s": settle_seconds})
+                continue
             f = inspect(path, c)
             f.delivery_id = did
             prior = known.lookup(did, f.sha256)

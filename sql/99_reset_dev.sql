@@ -8,7 +8,12 @@ DROP TABLE IF EXISTS billflow_dev.bronze.posfeed;
 DROP TABLE IF EXISTS billflow_dev.bronze.legacy_acct_master;
 -- registry feeds you ingested later: one bronze table per registry `table`, drop those too
 DROP TABLE IF EXISTS billflow_dev.ops.file_events;
+-- missing_files was a TABLE before and is a VIEW now. Run whichever matches what you have; the other errors, ignore it.
 DROP TABLE IF EXISTS billflow_dev.ops.missing_files;
+DROP VIEW IF EXISTS billflow_dev.ops.missing_files;
+DROP VIEW IF EXISTS billflow_dev.ops.v_landing_findings;
+DROP TABLE IF EXISTS billflow_dev.ops.calendar_checks;
+DROP TABLE IF EXISTS billflow_dev.ops.landing_findings;
 -- Step 4 originally used ops.file_manifest and ops.file_status_history. If you created them, drop them:
 DROP TABLE IF EXISTS billflow_dev.ops.file_manifest;
 DROP TABLE IF EXISTS billflow_dev.ops.file_status_history;
