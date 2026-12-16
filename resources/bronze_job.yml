@@ -7,28 +7,28 @@ resources:
       tasks:
         - task_key: bronze_fundhouse
           environment_key: default
-          max_retries: 2              # safe because the stream is idempotent (A10, A11)
+          max_retries: 1              # safe because the stream is idempotent (A10, A11)
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
             parameters: ["--catalog", "${var.catalog}", "--source", "fundhouse", "--src-path", "${workspace.file_path}/src"]
         - task_key: bronze_orders
           environment_key: default
-          max_retries: 2
+          max_retries: 1
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
             parameters: ["--catalog", "${var.catalog}", "--source", "orders", "--src-path", "${workspace.file_path}/src"]
         - task_key: bronze_positions
           environment_key: default
-          max_retries: 2
+          max_retries: 1
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
             parameters: ["--catalog", "${var.catalog}", "--source", "positions", "--src-path", "${workspace.file_path}/src"]
         - task_key: bronze_legacy_extract
           environment_key: default
-          max_retries: 2
+          max_retries: 1
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py

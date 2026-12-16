@@ -16,13 +16,13 @@ targets:
     mode: development        # prefixes resources with [dev <you>], pauses schedules
     default: true
     workspace:
-      host: https://<your-workspace>.cloud.databricks.com
+      host: https://dbc-f6231372-7579.cloud.databricks.com
   prod:
     mode: production
     variables:
       catalog: billflow_prod
     workspace:
-      host: https://<your-workspace>.cloud.databricks.com
+      host: https://dbc-f6231372-7579.cloud.databricks.com
       root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
     # Production jobs run as a service principal, never as a person (D3). Added in step 13.
     # run_as:
