@@ -50,9 +50,10 @@ def read_stream(spark, source: Source, p: dict):
         .option("cloudFiles.format", source.fmt)
         # Auto Loader stores the inferred schema here and tracks its evolution (A4).
         .option("cloudFiles.schemaLocation", p["schema"])
-        # New upstream column -> stream stops once with UnknownFieldException, schema is
-        # updated, and the job's retry picks it up. Plan for that retry (A4, A10).
-        .option("cloudFiles.schemaEvolutionMode", "addNewColumns")
+        # Billing: a new column needs business approval. The stream FAILS on a column it has not
+        # seen, instead of silently adding it. To approve: update the contract (contracts.py),
+        # then reset the schema for that source. Retrying cannot fix this error (A4, A10).
+        .option("cloudFiles.schemaEvolutionMode", "failOnNewColumns")
         # Values that do not fit the schema go to _rescued_data instead of being dropped (A5).
         .option("cloudFiles.rescuedDataColumn", "_rescued_data")
         # Only data files. Control files (.ctl) and _SUCCESS markers are handled separately.
@@ -81,7 +82,6 @@ def ingest(spark, catalog: str, source_name: str):
     q = (
         read_stream(spark, source, p)
         .writeStream.option("checkpointLocation", p["checkpoint"])
-        .option("mergeSchema", "true")           # let new columns flow into the Delta table
         .trigger(availableNow=True)              # process everything new, then stop: batch cost, streaming guarantees
         .toTable(p["table"])
     )

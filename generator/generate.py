@@ -5,11 +5,12 @@ Writes four sources into a landing folder laid out exactly like the S3 billing b
     <out>/landing/<source>/<yyyy>/<mm>/<dd>/<source>_<yyyymmdd>_<seq>.<ext>
     <out>/landing/<source>/<yyyy>/<mm>/<dd>/<source>_<yyyymmdd>_<seq>.<ext>.ctl   (control file)
 
-Sources (all data is invented):
-    fundhouse       csv, daily     fund transactions (BUY / SELL / DIV)
-    orders          json lines     brokerage orders with commission, nested `meta`
-    positions       pipe txt       weekly (Fridays) end-of-week holdings
-    legacy_extract  parquet        monthly fee accruals extracted from the legacy DB (path 2)
+Sources (all data is invented), each with a different completeness mode (how the sender
+proves the file is complete, see docs/STEP4_FILE_CONTROL.md):
+    fundhouse       csv, daily     fund transactions        SIDECAR  .ctl control file next to each file
+    orders          json lines     brokerage orders         NONE     data file only, no evidence at all
+    positions       pipe txt       weekly holdings          TRAILER  last record in the file = count + total
+    legacy_extract  parquet        monthly fee accruals     MARKER   _SUCCESS marker (we own this producer)
 
 Injected anomalies (on by default, recorded in <out>/_truth/anomalies.json so later steps can be tested):
     duplicate_file   one fundhouse file re-sent under a new name, same bytes          -> file-level dedup (A6)
@@ -81,9 +82,31 @@ class Writer:
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
 
-    def write(self, path: Path, payload: bytes, source: str, business_date: date, records: int, amount: Decimal):
+    def write(self, path: Path, payload: bytes, source: str, business_date: date, records: int, amount: Decimal,
+              mode: str = "SIDECAR"):
         path.write_bytes(payload)
-        self.write_ctl(path, source, business_date, records, amount)
+        if mode == "SIDECAR":
+            self.write_ctl(path, source, business_date, records, amount)
+        else:
+            self.log(path, source, business_date, records, amount, mode)
+
+    def log(self, path: Path, source: str, business_date: date, records: int, amount: Decimal, mode: str):
+        self.files.append({
+            "file_name": path.name, "source": source, "business_date": business_date.isoformat(),
+            "record_count": records, "control_amount": str(amount),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "completeness_mode": mode, "path": str(path.relative_to(self.landing)),
+        })
+
+    def write_marker(self, path: Path, source: str, business_date: date, records: int, amount: Decimal):
+        # _SUCCESS marker for a producer we own: written LAST, after the data file is complete.
+        # Plain Hadoop markers are empty; ours also carries counts so we can verify content.
+        marker = {
+            "file_name": path.name, "record_count": records, "control_amount": str(amount),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        (path.parent / "_SUCCESS").write_text(json.dumps(marker))
+        self.log(path, source, business_date, records, amount, "MARKER")
 
     def write_ctl(self, path: Path, source: str, business_date: date, records: int, amount: Decimal):
         # The control file is how upstream tells us what it SENT. Reconciliation (B6) compares against it.
@@ -97,7 +120,7 @@ class Writer:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         Path(str(path) + ".ctl").write_text(json.dumps(ctl, indent=2))
-        self.files.append({**ctl, "path": str(path.relative_to(self.landing))})
+        self.files.append({**ctl, "completeness_mode": "SIDECAR", "path": str(path.relative_to(self.landing))})
 
 
 def fundhouse_rows(rng, clients, d, n, anomalies, truth):
@@ -202,6 +225,8 @@ def positions_rows(rng, clients, d):
 def write_pipe(rows) -> bytes:
     cols = list(rows[0].keys())
     lines = ["|".join(cols)] + ["|".join(str(r[c]) for c in cols) for r in rows]
+    # Trailer record, as in mainframe-style feeds: TRAILER|record count|total market value.
+    lines.append(f"TRAILER|{len(rows)}|{control_amount(rows, 'market_value')}")
     return ("\n".join(lines) + "\n").encode()
 
 
@@ -236,8 +261,6 @@ def write_parquet(rows, path: Path) -> bool:
         ("updated_at", pa.timestamp("us", tz="UTC")),
     ])
     pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
-    # A _SUCCESS marker tells the reader the extract finished writing (A12).
-    (path.parent / "_SUCCESS").write_text("")
     return True
 
 
@@ -262,6 +285,9 @@ def generate(start: date, days: int, out: Path, seed: int = 42, clients_n: int =
     w = Writer(out)
     truth = {k: 0 for k in ["late_rows", "bad_rows", "unknown_client", "resent_records"]}
     truth.update({"duplicate_file": None, "schema_drift_from": None})
+    truth["completeness_modes"] = {
+        "fundhouse": "SIDECAR", "orders": "NONE", "positions": "TRAILER", "legacy_extract": "MARKER",
+    }
     drift_from = start + timedelta(days=days // 2) if anomalies else None
     truth["schema_drift_from"] = drift_from.isoformat() if drift_from else None
     carry: list[dict] = []
@@ -284,18 +310,18 @@ def generate(start: date, days: int, out: Path, seed: int = 42, clients_n: int =
             orders, carry = orders_rows(rng, clients, d, rows_per_day // 2, drift_from, anomalies, truth, carry)
             p = w.path_for("orders", d, 1, "json")
             payload = ("\n".join(json.dumps(r) for r in orders) + "\n").encode()  # JSON Lines
-            w.write(p, payload, "orders", d, len(orders), control_amount(orders, "commission"))
+            w.write(p, payload, "orders", d, len(orders), control_amount(orders, "commission"), mode="NONE")
 
         if d.weekday() == 4:  # weekly positions on Fridays
             pos = positions_rows(rng, clients, d)
             p = w.path_for("positions", d, 1, "txt")
-            w.write(p, write_pipe(pos), "positions", d, len(pos), control_amount(pos, "market_value"))
+            w.write(p, write_pipe(pos), "positions", d, len(pos), control_amount(pos, "market_value"), mode="TRAILER")
 
         if (d + timedelta(days=1)).month != d.month:  # month end: legacy extract (path 2)
             acc = legacy_rows(rng, clients, d)
             p = w.path_for("legacy_extract", d, 1, "parquet")
             if write_parquet(acc, p):
-                w.write_ctl(p, "legacy_extract", d, len(acc), control_amount(acc, "fee_amount"))
+                w.write_marker(p, "legacy_extract", d, len(acc), control_amount(acc, "fee_amount"))
 
     w.truth_dir.mkdir(parents=True, exist_ok=True)
     (w.truth_dir / "anomalies.json").write_text(json.dumps(truth, indent=2))

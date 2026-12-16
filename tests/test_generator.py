@@ -15,13 +15,15 @@ def out(tmp_path_factory) -> Path:
     return o
 
 
-def test_layout_and_control_files(out):
+def test_each_source_uses_its_completeness_mode(out):
     landing = out / "landing"
-    for src in ["fundhouse", "orders", "positions"]:
-        files = [p for p in (landing / src).rglob("*") if p.is_file() and not p.name.endswith(".ctl")]
-        assert files, src
-        for f in files:
-            assert Path(str(f) + ".ctl").exists(), f
+    for p in (landing / "fundhouse").rglob("*.csv"):
+        assert Path(str(p) + ".ctl").exists(), p                      # SIDECAR
+    assert not list((landing / "orders").rglob("*.ctl"))              # NONE
+    assert not list((landing / "positions").rglob("*.ctl"))           # TRAILER, inside the file
+    last = next((landing / "positions" / "2026" / "11" / "06").glob("*.txt")).read_text().splitlines()[-1]
+    assert last.startswith("TRAILER|")
+    assert list((landing / "legacy_extract").rglob("_SUCCESS"))       # MARKER
 
 
 def test_control_counts_match_csv(out):

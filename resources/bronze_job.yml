@@ -1,4 +1,4 @@
-# Bronze ingestion job: one task per source, running in parallel (D6).
+# Ingestion job: bronze per source in parallel, then the file control task (D6).
 resources:
   jobs:
     billflow_bronze:
@@ -33,6 +33,19 @@ resources:
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
             parameters: ["--catalog", "${var.catalog}", "--source", "legacy_extract", "--src-path", "${workspace.file_path}/src"]
+        # Runs even if a bronze task failed (ALL_DONE): hold-and-alert, one bad feed must not
+        # stop the control check of the other feeds.
+        - task_key: file_control
+          depends_on:
+            - task_key: bronze_fundhouse
+            - task_key: bronze_orders
+            - task_key: bronze_positions
+            - task_key: bronze_legacy_extract
+          run_if: ALL_DONE
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/billflow/control/run_control.py
+            parameters: ["--catalog", "${var.catalog}", "--src-path", "${workspace.file_path}/src"]
       environments:
         - environment_key: default
           spec:

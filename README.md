@@ -13,8 +13,11 @@ Everything here is invented. No employer code, schemas, names or data.
 | `generator/generate.py` | Synthetic feed generator with injected anomalies and ground truth in `_truth/` |
 | `src/billflow/sources.py` | One config entry per upstream source (format, glob, reader options, bronze table) |
 | `src/billflow/bronze/ingest.py` | Auto Loader bronze ingestion, one stream per source |
+| `src/billflow/contracts.py` | Schema and completeness contract per source (strict, versioned in git) |
+| `src/billflow/control/` | File control: checks (pure Python), manifest, gate, control job |
 | `sql/00_setup_catalog.sql` | Unity Catalog catalog, schemas and volumes |
 | `databricks.yml`, `resources/` | Declarative Automation Bundle (formerly Asset Bundles): jobs as code |
+| `docs/STEP4_FILE_CONTROL.md` | How Step 4 works, 15 scenarios with interview questions, runbook |
 | `tests/` | pytest, runs locally without Spark |
 
 ## Build order
@@ -72,3 +75,35 @@ FROM billflow_dev.bronze.fundhouse_txn GROUP BY _source;
 ```
 
 6. Run the job again. Row counts must not change. Explain why (checkpoint, A11).
+
+## Step 4: file control (manifest, contracts, gate)
+
+Read [docs/STEP4_FILE_CONTROL.md](docs/STEP4_FILE_CONTROL.md) first. The generator changed (each source now proves completeness differently), so reprocess from scratch:
+
+```bash
+git pull && pip install -e ".[dev]" && pytest -q
+rm -rf data && python -m generator.generate --out data
+python -m billflow.control.cli data/landing      # see every verdict locally, no Databricks needed
+```
+
+Then on Databricks:
+1. Run `sql/99_reset_dev.sql` (drops dev tables, then run its two `dbutils.fs.rm` lines in a notebook cell).
+2. Upload the new feeds (same loop as before, including `.ctl` and `_SUCCESS` files).
+3. `databricks bundle deploy -t dev && databricks bundle run billflow_bronze -t dev`. The job now has a `file_control` task after the four bronze tasks.
+4. Inspect:
+
+```sql
+SELECT source, status, evidence_level, count(*) FROM billflow_dev.ops.file_manifest GROUP BY ALL ORDER BY 1, 2;
+SELECT file_name, status, reason FROM billflow_dev.ops.v_files_needing_action;
+SELECT * FROM billflow_dev.ops.missing_files;
+```
+
+Exercises (write down what you expect before you run each):
+1. Which files are not OK on the first run, and why? (Hint: the `venue` column and the `_002` copy.)
+2. Approve `venue`: add it to `optional_columns` for orders in `contracts.py`, bump `version` to "2", redeploy, rerun. What happens to the held files, and to `contract_version`?
+3. Delete one fundhouse file and its `.ctl` from the volume. Rerun. Which table tells you, and why could no per-file check see it?
+4. Edit the count in one `.ctl`. Predict the status and the exact reason text.
+5. Truncate a JSON file to half its size. It has no control file. How is it caught?
+6. Overwrite one already-processed file with different content. What does bronze contain, and what does the manifest say?
+7. Upload orders files up to 2026-11-13 only, run, then upload the rest and run again. Which task fails, with what error, and why does retrying not help?
+8. Rerun the job with no changes. What changed in `file_status_history`?
