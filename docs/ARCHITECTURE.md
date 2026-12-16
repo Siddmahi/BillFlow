@@ -48,7 +48,7 @@ The ops schema is the audit trail: which file arrived, which run used it, whethe
 - **bronze:** `fundhouse_txn`, `orders_txn`, `positions_txn`, `legacy_txn`
 - **silver:** `transactions`, `dim_client` (SCD2), `dim_fee_schedule` (SCD2), `quarantine_transactions`
 - **gold:** `billing_run`, `fct_billing_line`, `trn_outbox`
-- **ops:** `file_manifest`, `run_log`, `recon_results`, `delivery_log`
+- **ops:** `file_events` (state: `file_state`), `run_log`, `recon_results`, `delivery_log`
 
 ## A. Ingestion and reliability
 
@@ -61,7 +61,7 @@ The rule for this layer: bronze is append-only, lossless and replayable. Every r
 | A3 | File notification vs directory listing | Landing bucket | Directory listing for low volume (default); file notification (SQS/SNS, or managed file events) for millions of files | Listing a bucket with millions of files every run, slow and costly | When do you switch to file notification mode, and what does it need in AWS? |
 | A4 | Schema inference and evolution | csv/json sources | `cloudFiles.schemaLocation`, `schemaHints` for key columns, `schemaEvolutionMode=addNewColumns` | `inferSchema` on every run; a new column silently breaks or drops | What happens when upstream adds a column mid-month? |
 | A5 | Rescued data | All bronze tables | Keep `_rescued_data`; alert when non-null; never drop bad rows silently | `mode=DROPMALFORMED` hides data loss | Where do type-mismatched values go and who sees them? |
-| A6 | Duplicate files (file-level idempotency) | Landing + `ops.file_manifest` | Auto Loader tracks processed paths in its checkpoint; also hash content (`sha256`) into a manifest so a renamed re-send is caught | Trusting file name only; `cloudFiles.allowOverwrites=true` without thinking | Upstream re-sends the same file under a new name. What happens? |
+| A6 | Duplicate files (file-level idempotency) | Landing + `ops.file_events` | Auto Loader tracks processed paths in its checkpoint; also hash content (`sha256`) into a manifest so a renamed re-send is caught | Trusting file name only; `cloudFiles.allowOverwrites=true` without thinking | Upstream re-sends the same file under a new name. What happens? |
 | A7 | Record-level dedup | Silver | Business key + `row_hash`; `dropDuplicatesWithinWatermark` in streams, `MERGE` on key in batch | `distinct()` on the whole row, which misses re-sends with a new ingest time | File-level vs record-level dedup: why do you need both? |
 | A8 | Late and out-of-order data | Transactions arriving after month close | Separate `event_date` from `ingest_ts`; bill by business date; late rows trigger an adjustment run, not an edit of a closed invoice | Partitioning by ingest date and billing on it | A trade for Nov 28 arrives Dec 3 after billing closed. What do you do? |
 | A9 | Watermarks | Streaming dedup and aggregations | `withWatermark(event_ts, '3 days')` sized from measured lateness | No watermark, state grows forever; or too short, late rows dropped silently | What does a watermark bound, and what happens to data later than it? |
@@ -133,7 +133,7 @@ Start on Databricks Free Edition (serverless, Unity Catalog, volumes, at no cost
 1. **Generate synthetic feeds locally.** Run `python -m generator.generate` and inspect the 4 sources, the trailers and the injected anomalies (duplicate file, late rows, bad rows, new column). Topics: A1.
 2. **Create Unity Catalog objects.** Run `sql/00_setup_catalog.sql`: catalog, `bronze`/`silver`/`gold`/`ops` schemas, landing and outbox volumes. Topics: D1, D2.
 3. **Bronze ingestion with Auto Loader.** Upload the landing files, run `src/billflow/bronze/ingest.py` for all 4 sources, check `_source_file`, `_rescued_data`, then run it again and prove zero new rows. Topics: A2, A4, A5, A11.
-4. **File manifest and duplicate-file detection.** Hash each file into `ops.file_manifest`; prove the renamed re-send is flagged. Topic: A6.
+4. **File manifest and duplicate-file detection.** Hash each file into `ops.file_events`; prove the renamed re-send is flagged. Topic: A6.
 5. **Silver transactions.** Type, conform, dedup on business key, MERGE, quarantine bad rows. Topics: B1, B2, B5, A7.
 6. **SCD2 dimensions.** `dim_client`, `dim_fee_schedule`; bill a mid-month rate change correctly. Topic: B3.
 7. **Gold billing run.** `fct_billing_line`, `billing_run`, decimal money, deterministic re-runs. Topics: B7, B8.

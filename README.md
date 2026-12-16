@@ -14,7 +14,7 @@ Everything here is invented. No employer code, schemas, names or data.
 | `src/billflow/sources.py` | One config entry per upstream source (format, glob, reader options, bronze table) |
 | `src/billflow/bronze/ingest.py` | Auto Loader bronze ingestion, one stream per source |
 | `src/billflow/contracts.py` | Schema and completeness contract per source (strict, versioned in git) |
-| `src/billflow/control/` | File control: checks (pure Python), manifest, gate, control job |
+| `src/billflow/control/` | File control: checks (pure Python), event log, gate, control job, `release.py` |
 | `sql/00_setup_catalog.sql` | Unity Catalog catalog, schemas and volumes |
 | `databricks.yml`, `resources/` | Declarative Automation Bundle (formerly Asset Bundles): jobs as code |
 | `docs/STEP4_FILE_CONTROL.md` | How Step 4 works, 15 scenarios with interview questions, runbook |
@@ -76,7 +76,7 @@ FROM billflow_dev.bronze.fundhouse_txn GROUP BY _source;
 
 6. Run the job again. Row counts must not change. Explain why (checkpoint, A11).
 
-## Step 4: file control (manifest, contracts, gate)
+## Step 4: file control (contracts, event log, gate)
 
 Read [docs/STEP4_FILE_CONTROL.md](docs/STEP4_FILE_CONTROL.md) first. The generator changed (each source now proves completeness differently), so reprocess from scratch:
 
@@ -93,8 +93,8 @@ Then on Databricks:
 4. Inspect:
 
 ```sql
-SELECT source, status, evidence_level, count(*) FROM billflow_dev.ops.file_manifest GROUP BY ALL ORDER BY 1, 2;
-SELECT file_name, status, reason FROM billflow_dev.ops.v_files_needing_action;
+SELECT source, status, evidence_level, count(*) FROM billflow_dev.ops.file_state GROUP BY ALL ORDER BY 1, 2;
+SELECT delivery_id, status, reason FROM billflow_dev.ops.v_files_needing_action;
 SELECT * FROM billflow_dev.ops.missing_files;
 ```
 
@@ -106,4 +106,7 @@ Exercises (write down what you expect before you run each):
 5. Truncate a JSON file to half its size. It has no control file. How is it caught?
 6. Overwrite one already-processed file with different content. What does bronze contain, and what does the manifest say?
 7. Upload orders files up to 2026-11-13 only, run, then upload the rest and run again. Which task fails, with what error, and why does retrying not help?
-8. Rerun the job with no changes. What changed in `file_status_history`?
+8. Rerun the job with no changes. How many new rows appear in `ops.file_events`, and why?
+9. Copy an existing fundhouse file (and its `.ctl`) into the NEXT day's folder under a new name. Predict the status (hint: same bytes, different business date).
+10. Change one character of an already-processed file without changing its length, preserve its timestamp, rerun the job, then run it with `--verify-all`. Which run notices, and what does that tell you about metadata checks?
+11. Run `release.py` on a held file with and without `--reason`. Then read that delivery's full history from `ops.file_events`.

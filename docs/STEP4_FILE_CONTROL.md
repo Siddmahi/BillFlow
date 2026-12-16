@@ -1,6 +1,11 @@
-# Step 4: file control layer (manifest, contracts, gate)
+# Step 4: file control layer (contracts, event log, gate)
 
-Topics: A4, A5, A6, A8, A12, B6, D5, D11, D12.
+Topics: A4, A5, A6, A8, A12, B6, D5, D11, D12. Revised after design review (see "Design decisions").
+
+## What file control is, and is not
+
+File control proves: *the file we hold is the file the sender sent, once, complete, in the agreed shape.*
+It does not prove the transactions are right. A file can have the correct hash, count, total and schema and still contain wrong prices, unknown clients or blank keys. Business validation (referential integrity, ranges, rules, reconciliation to an independent source) belongs to silver (Step 5). A test pins this boundary: a fundhouse file with unparseable amounts and blank client ids is accepted by file control.
 
 ## How it works
 
@@ -8,20 +13,72 @@ Topics: A4, A5, A6, A8, A12, B6, D5, D11, D12.
 landing files --> bronze (Auto Loader, lossless, ingests everything)
       |
       +--> file control job (run_control.py), per file, in this order:
-             1 complete   evidence present and matching (.ctl / trailer / _SUCCESS, size, SHA-256)
-             2 duplicate  same bytes under another name, or same path with different bytes
+             1 complete   evidence present and matching (.ctl / trailer / _SUCCESS, hash)
+             2 identity   overwrite of a known delivery? identical bytes seen before?
              3 contract   columns, order, types vs contracts.py (strict)
              4 counts     record count and control amount vs the sender's claim
              5 anomaly    row count far from the recent median
-             --> ops.file_manifest (verdict), ops.file_status_history (audit), ops.missing_files
+             --> appends events to ops.file_events  (never updates anything)
       |
-      +--> ops.v_released_files  = the gate. Silver reads ONLY these files.
-           ops.v_files_needing_action = what a human must look at.
+      +--> ops.file_state          current state = latest event per version (a view)
+           ops.v_released_files    the gate: silver reads only these file versions
+           ops.v_files_needing_action, ops.missing_files
 ```
 
-Bronze keeps everything, including duplicates and bad files. The manifest decides what may be billed.
+## Identities
 
-## Completeness modes (per source, in contracts.py)
+| Concept | Definition | Answers |
+| --- | --- | --- |
+| Delivery id | source + path relative to the landing root, e.g. `fundhouse/2026/11/05/fundhouse_20261105_001.csv` | Which delivery is this? Location independent, survives a bucket move |
+| Content id | SHA-256 of the bytes | Have we received exactly these bytes before? |
+| Version | (delivery id, content id) | One delivery has several versions only if it was overwritten |
+
+The key (delivery id, content id) makes version rows unique. It does **not** detect duplicates. Duplicate detection is a separate, deterministic rule over content ids:
+
+- Among identical bytes from one source, the earliest (first_seen, delivery id) is canonical.
+- Later copies with the **same business date** are `DUPLICATE` (a re-send).
+- Later copies with a **different business date** are `REPEATED_CONTENT`, held: usually a stale file resent as today's. A source that legitimately sends identical snapshots (for example zero-activity files) sets `allow_repeated_content=True` in its contract, with business sign-off.
+- Same delivery id with different bytes is `OVERWRITE_HELD`.
+
+## Overwrites
+
+Policy: **an in-place overwrite is never accepted automatically.** The accepted correction path is a new delivery name (`_002`, `_v2`). If upstream insists the overwrite is the correction, an operator releases that version and a targeted bronze reprocess loads it (Step 16), because Auto Loader ignores a re-written path by default.
+
+Detection, strongest first:
+1. **Prevent it.** S3 can require conditional writes so a PUT to an existing key is refused: a bucket policy that demands the `s3:if-none-match` header ([AWS docs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html)). Prevention beats detection.
+2. **Stored fingerprint.** Every version's SHA-256 is stored, so any re-hash that differs is caught.
+3. **Cheap check every run.** Settled files with unchanged size and mtime are skipped. This is a cost shortcut only. A test shows an overwrite that keeps size and mtime is invisible to it.
+4. **The guarantee: `--verify-all`.** Re-hashes every file. `resources/verify_job.yml` schedules it weekly (paused until you enable it in prod). Detection delay is therefore at most one verify interval; say so in interviews.
+
+## State changes are atomic by construction
+
+`ops.file_events` is append-only. Current state is a view over the latest event per version. A control run, a reconcile fix and a manual release are each **one insert into one table**, so state and history cannot disagree and there is no second statement to fail. Manual decisions go through `release.py`, which requires an actor and a reason and refuses files already settled. Databricks also offers multi-statement transactions (`BEGIN ATOMIC`) but only for Unity Catalog managed tables with catalog commits enabled, on serverless, a SQL warehouse or Runtime 18.0+ ([docs](https://docs.databricks.com/aws/en/transactions/)). The event design needs none of that and is portable.
+
+## Concurrency
+
+If two control runs overlap (a manual run during the scheduled one, or a verify run):
+- Writes are **blind appends**. They do not read-modify-write, so they do not conflict under Delta's optimistic concurrency. (A `MERGE` on a plain Delta table would have raised a conflict in one run, and Delta does not enforce key uniqueness, so we avoided MERGE.)
+- Both runs may judge from a stale view and both release one of two identical files. `reconcile()` re-derives duplicate ownership from the whole state each run and appends a corrective `RECONCILED` event for the later copy. A test reproduces exactly this race.
+- Operator decisions are never overturned by an automatic re-check, even under `--verify-all`.
+- `max_concurrent_runs: 1` on each job lowers the odds of overlap but is a safeguard, not the correctness mechanism.
+- Residual window: between a racing release and the next reconcile, silver could read both copies. Silver must read through the gate at run time, and billing runs only after a clean control pass. State this limit plainly.
+
+## The gate identifies a file version
+
+Bronze rows carry `_source_file`, `_file_size` and `_file_modified_ts`. Silver joins on those, not on the path alone:
+
+```sql
+SELECT b.*
+FROM billflow_dev.bronze.fundhouse_txn b
+JOIN billflow_dev.ops.v_released_files r
+  ON r.delivery_id = regexp_extract(b._source_file, '/landing/files/(.*)$', 1)
+ AND r.size_bytes = b._file_size
+ AND r.modified_epoch_ms = unix_millis(b._file_modified_ts);
+```
+
+Corrected resends and historical versions get different (size, mtime) and different hashes, so bronze rows map to exactly one manifest version. The hash itself is not on bronze rows (hashing every row is wasteful), so the gate is as strong as size plus mtime plus prevention and the verify sweep. If a delivery has an unresolved overwritten version, the whole delivery is blocked until an operator resolves it.
+
+## Completeness modes
 
 | Source | Mode | Evidence |
 | --- | --- | --- |
@@ -30,65 +87,77 @@ Bronze keeps everything, including duplicates and bad files. The manifest decide
 | legacy_extract (parquet) | MARKER | `_SUCCESS` written last, carrying count, amount, hash |
 | orders (json) | NONE | nothing: delivery contract, calendar, statistics |
 
-Evidence level stored per file: STRONG (a claim was compared), MEDIUM (marker only), WEAK (nothing to compare).
+Evidence level per file: STRONG (a claim was compared), MEDIUM (marker only), WEAK (nothing). It describes transmission evidence, not data quality.
 
 ## Status reference
 
 | Status | Meaning | Silver reads it? | Who acts |
 | --- | --- | --- | --- |
-| OK | passed every check | yes | nobody |
-| DUPLICATE | identical bytes already received | no | nobody, logged |
+| OK | passed every file-level check | yes | nobody |
+| DUPLICATE | identical bytes, same business date, already received | no | nobody, logged |
+| REPEATED_CONTENT | identical bytes, different business date | no | confirm with upstream |
 | AWAITING_CONTROL | control file or marker not here yet | no | wait; re-evaluated every run |
 | INCOMPLETE | truncated, corrupt, unreadable, hash differs from sender's | no | upstream resends |
-| OVERWRITE_HELD | known path now has different bytes | no | confirm with upstream |
+| OVERWRITE_HELD | known delivery now has different bytes | no (blocks the delivery) | confirm with upstream |
 | SCHEMA_VIOLATION | column added, removed, renamed, reordered or type changed | no | contract PR or upstream fix |
 | COUNT_MISMATCH | rows or amount differ from sender's claim | no | upstream confirms or resends |
 | ANOMALY | volume far from normal | no | human review |
-| RELEASED_MANUAL | operator accepted a held file | yes | audit logged |
-| SUPERSEDED | replaced by a corrected resend | no | operator sets it |
+| RELEASED_MANUAL | operator accepted a held version | yes | audit in events |
+| SUPERSEDED | operator rejected it in favour of a corrected resend | no | audit in events |
 
-## Scenarios, with the interview question for each
+## Scenarios with interview questions
 
-1. **Same file, same name, delivered twice.** Auto Loader ignores the path. Manifest keyed on (path, hash) registers once. *Q: how do you make ingestion idempotent?*
-2. **Same bytes, new name.** Auto Loader ingests it, manifest marks DUPLICATE, silver never reads it. *Q: the same file arrives as `_002`. Do you double-bill?*
-3. **Same name, different bytes (overwrite).** Auto Loader ignores it by default, so bronze keeps the first version. Manifest flags OVERWRITE_HELD so someone asks upstream. *Q: what happens if upstream overwrites a processed file?*
-4. **Truncated in transit.** Hash differs from the sender's, or the trailer is missing, or a JSON line is cut: INCOMPLETE. *Q: how do you detect a partial file with and without a control file?*
-5. **Control file arrives late.** AWAITING_CONTROL, then OK on a later run, no manual step. *Q: the data file lands before its `.ctl`. What happens?*
-6. **Count or total disagrees with the sender.** COUNT_MISMATCH. *Q: what is a control total and what do you do on mismatch?*
-7. **Unapproved new column.** Auto Loader `failOnNewColumns` stops that bronze stream; the manifest independently marks the file SCHEMA_VIOLATION. Approving = contract PR, then rerun: held files are re-evaluated and released. *Q: upstream adds a column. Walk me through it.*
-8. **Renamed or removed column.** SCHEMA_VIOLATION with "missing" and "unapproved" lists. Auto Loader alone would just produce nulls. *Q: why is a rename more dangerous than a new column?*
-9. **Type change vs a few bad values.** A whole column failing to parse (over 5% of rows) is a type change: SCHEMA_VIOLATION. A handful of bad values is a row problem: file stays OK, rows are quarantined in silver (Step 5). *Q: where is the line between a bad row and a bad file?*
-10. **File never arrives.** Per-file checks cannot see it. The expected-file calendar writes it to `ops.missing_files`. *Q: what is the most dangerous failure in file ingestion and how do you detect it?*
-11. **Volume collapses (50 rows instead of 5,000).** ANOMALY. The only protection for a NONE source. *Q: no control file exists. How do you trust the feed?*
-12. **File still being written.** Upstream renames when done; our globs (`*.csv`, `*.json`) never match `.tmp` or `.part`. On S3 a single PUT is atomic. *Q: how do you avoid reading a half-written file?*
-13. **Late file after the period closed.** Control accepts it (OK). The billing rule (adjustment, not edit) is Step 16. *Q: late data and closed invoices?*
-14. **Re-running the control job.** Settled files are skipped (same size and mtime), held files re-evaluated, MERGE keyed on (path, hash), history only on change. *Q: is your validation step safe to retry?*
-15. **Operator override.** Released files get RELEASED_MANUAL with who, when, why in the history. Never edit or delete bronze. *Q: business says bill it anyway. How?*
+1. **Same name, same bytes, twice.** Auto Loader ignores the path; one version row. *How is ingestion idempotent?*
+2. **Same bytes, new name, same date.** DUPLICATE. *`_002` arrives. Do you double-bill?*
+3. **Same bytes, new name, next day's folder.** REPEATED_CONTENT. *When is identical content legitimate, and who decides?*
+4. **Overwrite, different bytes.** OVERWRITE_HELD; bronze keeps the first version. *What if upstream overwrites a processed file?*
+5. **Overwrite that preserves size and mtime.** Only the verify sweep (or prevention) catches it. *What can metadata checks never guarantee?*
+6. **Truncated in transit.** Hash, trailer or a cut JSON line: INCOMPLETE. *Detect a partial file with and without a control file?*
+7. **Control file arrives late.** AWAITING_CONTROL, then OK automatically. *The data lands before its `.ctl`?*
+8. **Count or total disagrees.** COUNT_MISMATCH. *What is a control total?*
+9. **Unapproved new column.** `failOnNewColumns` stops that bronze stream; the file is also SCHEMA_VIOLATION. Approval is a contract PR. *Upstream adds a column?*
+10. **Renamed or removed column.** SCHEMA_VIOLATION. *Why is a rename worse than a new column?*
+11. **Type change vs bad rows.** Over 5% of a column unparseable is a type change (file); a few bad values are rows (silver). *Where is the line?*
+12. **File never arrives.** `ops.missing_files` from the expected-file calendar. *Most dangerous ingestion failure?*
+13. **Volume collapses.** ANOMALY; the only protection for a NONE source. *No control file. How do you trust the feed?*
+14. **File still being written.** Rename-when-done contract; globs never match `.tmp` or `.part`; S3 PUT is atomic. *Half-written files?*
+15. **Late file after period close.** Control accepts; billing rule is Step 16. *Late data and closed invoices?*
+16. **Overlapping runs.** Blind appends plus reconcile. *Two jobs inspect the same file. What happens?*
+17. **Manual release.** One event, actor and reason mandatory. *"Bill it anyway": how, with an audit trail?*
+18. **Everything passes, data still wrong.** Silver's job. *Completeness is not correctness: explain.*
 
-## Operator runbook (SQL)
+## Operator runbook
 
 ```sql
--- what needs action
-SELECT source, file_name, status, reason FROM billflow_dev.ops.v_files_needing_action;
+SELECT source, delivery_id, status, reason FROM billflow_dev.ops.v_files_needing_action;
 SELECT * FROM billflow_dev.ops.missing_files;
-
--- release a held file (always with a reason; the history row is the audit trail)
-UPDATE billflow_dev.ops.file_manifest
-SET status = 'RELEASED_MANUAL', reason = concat(reason, ' | released: <who>, <why>')
-WHERE file_name = 'fundhouse_20261105_001.csv' AND status = 'COUNT_MISMATCH';
-INSERT INTO billflow_dev.ops.file_status_history
-SELECT file_path, sha256, status, reason, current_timestamp(), 'manual'
-FROM billflow_dev.ops.file_manifest WHERE file_name = 'fundhouse_20261105_001.csv';
-
--- the gate, as silver will use it
-SELECT b.* FROM billflow_dev.bronze.fundhouse_txn b
-JOIN billflow_dev.ops.v_released_files r ON replace(b._source_file, 'dbfs:', '') = r.file_path;
+SELECT event_ts, event_type, actor, status, reason
+FROM billflow_dev.ops.file_events WHERE delivery_id = 'fundhouse/2026/11/05/fundhouse_20261105_001.csv'
+ORDER BY event_ts;   -- full audit trail of one delivery
 ```
 
-## Known limits (say these in interviews, they show judgement)
+Release or reject a held version (never by hand-written SQL):
 
-- **Scale.** The control job reads files with plain Python. Fine for MB-sized feeds. For GB files, count and sum in Spark and use object-store checksums (S3 SHA-256) instead of re-reading bytes.
-- **Path-level gate.** Bronze keeps the first version of an overwritten path, so gating by path is correct only because overwrites are not reingested. If you enable `allowOverwrites`, gate by (path, hash).
-- **Control files are not signed.** A tampered file with a matching tampered `.ctl` passes. Add signatures or checksums over a separate channel when trust is low.
-- **Calendar ignores holidays.** Real calendars need a holiday table.
-- **Anomaly thresholds** (2x the median of the last 5 files, minimum 3 files of history) are per-source tuning, not universal.
+```bash
+python src/billflow/control/release.py --catalog billflow_dev --src-path . \
+  --delivery-id fundhouse/2026/11/05/fundhouse_20261105_001.csv --sha256 HASH \
+  --actor your_name --reason "why" [--supersede]
+```
+
+## Design decisions (from review) and remaining limits
+
+| Review point | Decision |
+| --- | --- |
+| Delivery vs content identity | Separate concepts, separate columns, explicit duplicate and repeat policy |
+| Overwrite detection | Stored hash, prevention at the bucket, weekly full re-hash; metadata is only a shortcut |
+| Manifest and history consistency | One append-only event table; state is derived; no dual write |
+| Gate identity | Join on delivery id + size + mtime; delivery blocked while an overwrite is unresolved |
+| Concurrency | Blind appends, deterministic derivation, reconcile, job concurrency 1 |
+| Completeness vs correctness | Documented boundary and a test; silver owns business validation |
+
+Limits to state honestly:
+- Gate strength depends on size + mtime because bronze rows do not carry the content hash. Bucket-level overwrite prevention is the real fix.
+- A short window exists between a race and the next reconcile.
+- The control job reads files in Python (fine for MB feeds; at GB scale count in Spark and use object-store checksums).
+- Control files are not signed. The calendar ignores holidays. Anomaly thresholds need per-source tuning.
+- The Spark and Delta code paths are not exercised by the local tests.

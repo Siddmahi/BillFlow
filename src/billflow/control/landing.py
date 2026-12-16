@@ -1,47 +1,86 @@
 """Evaluate every file in the landing zone against its contract. Pure Python, no Spark.
 
-The Databricks job (run_control.py) loads the known manifest rows, calls evaluate_landing,
-then persists the returned records. The same function runs in unit tests.
+Identities (do not mix them up):
+  delivery id   source + path relative to the landing root. Answers "which delivery is this?".
+                Location independent, so it survives moving the bucket.
+  content id    SHA-256 of the bytes. Answers "have we received exactly these bytes before?".
+  version       (delivery id, content id). One delivery can have several versions if overwritten.
 
-Idempotent by design: files already in a terminal state with the same size and modification
-time are skipped; held files are re-evaluated every run, so a corrected contract, a late
-control file or an operator release is picked up automatically.
+State is event-sourced: this module returns EVENTS (immutable facts). Current state is derived
+from the latest event per version, so a status change is one append, never a two-table update,
+and two overlapping runs cannot corrupt each other. See docs/STEP4_FILE_CONTROL.md.
+
+Duplicate rule is deterministic: among identical bytes from one source, the earliest
+(first_seen_ts, delivery_id) is canonical; later ones are DUPLICATE (same business date) or
+REPEATED_CONTENT (different business date). reconcile() re-derives this from the whole state,
+so a race between runs is repaired by the next run.
 """
 from __future__ import annotations
 
 import fnmatch
+import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from billflow.contracts import CONTRACTS, Contract
-from billflow.control.checks import OK, RELEASED, TERMINAL, Context, evaluate, inspect_file
+from billflow.control.checks import (
+    DUPLICATE,
+    OK,
+    RELEASED,
+    RELEASED_MANUAL,
+    REPEATED_CONTENT,
+    SUPERSEDED,
+    TERMINAL,
+    Context,
+    evaluate,
+    inspect_file,
+)
 from billflow.sources import get_source
+
+OPERATOR_DECIDED = {RELEASED_MANUAL, SUPERSEDED}   # never overridden by an automatic re-check
+NOT_CANONICAL = {DUPLICATE, REPEATED_CONTENT}
 
 
 class KnownState:
-    """What the manifest already knows. Built from manifest rows (dicts)."""
+    """Current state, built from the latest event per version (ops.file_state)."""
 
     def __init__(self, rows=()):
-        self.by_path: dict[str, list[dict]] = defaultdict(list)
-        self.hash_to_path: dict[str, str] = {}
-        self.history: dict[str, list[int]] = defaultdict(list)
+        self.by_delivery: dict[str, list[dict]] = defaultdict(list)
+        self.by_hash: dict[tuple, list[dict]] = defaultdict(list)
         self.arrived: dict[str, set[date]] = defaultdict(set)
-        ordered = sorted(rows, key=lambda r: (r["first_seen_ts"], r["file_path"]))
-        for r in ordered:
+        for r in sorted(rows, key=lambda r: (r["first_seen_ts"], r["delivery_id"])):
             self.add(r)
 
     def add(self, r: dict) -> None:
-        self.by_path[r["file_path"]] = [x for x in self.by_path[r["file_path"]] if x["sha256"] != r["sha256"]] + [r]
-        if r["status"] != "DUPLICATE":
-            self.hash_to_path.setdefault(r["sha256"], r["file_path"])
+        did, sha, key = r["delivery_id"], r["sha256"], (r["source"], r["sha256"])
+        self.by_delivery[did] = [x for x in self.by_delivery[did] if x["sha256"] != sha] + [r]
+        self.by_hash[key] = [x for x in self.by_hash[key] if x["delivery_id"] != did]
+        if r["status"] not in NOT_CANONICAL:
+            self.by_hash[key].append(r)
         if r["business_date"]:
             self.arrived[r["source"]].add(r["business_date"])
-        if r["status"] in RELEASED and r["measured_records"] is not None:
-            self.history[r["source"]].append(r["measured_records"])
 
-    def lookup(self, path: str, sha: str) -> dict | None:
-        return next((x for x in self.by_path.get(path, []) if x["sha256"] == sha), None)
+    def lookup(self, delivery_id: str, sha: str) -> dict | None:
+        return next((x for x in self.by_delivery.get(delivery_id, []) if x["sha256"] == sha), None)
+
+    def earlier_holder(self, source: str, sha: str, delivery_id: str, first_seen) -> tuple | None:
+        mine = (first_seen, delivery_id)
+        earlier = [r for r in self.by_hash.get((source, sha), [])
+                   if r["delivery_id"] != delivery_id and (r["first_seen_ts"], r["delivery_id"]) < mine]
+        if not earlier:
+            return None
+        h = min(earlier, key=lambda r: (r["first_seen_ts"], r["delivery_id"]))
+        return h["delivery_id"], h["business_date"]
+
+    def history_before(self, source: str, business_date, delivery_id: str, n: int = 5) -> list[int]:
+        """Row counts of released files of this source that precede this one chronologically."""
+        mine = (business_date or date.min, delivery_id)
+        rows = [r for rs in self.by_delivery.values() for r in rs
+                if r["source"] == source and r["status"] in RELEASED and r["measured_records"] is not None
+                and (r["business_date"] or date.min, r["delivery_id"]) < mine]
+        rows.sort(key=lambda r: (r["business_date"] or date.min, r["delivery_id"]))
+        return [r["measured_records"] for r in rows][-n:]
 
 
 def expected_dates(cadence: str, start: date, end: date) -> list[date]:
@@ -64,46 +103,99 @@ def list_files(root: Path, c: Contract) -> list[Path]:
     return sorted(files, key=lambda p: (p.parts[-4:-1], p.name))
 
 
+def _event(fields: dict, now, run_id, event_type="EVALUATED", actor="control") -> dict:
+    return {**fields, "event_id": uuid.uuid4().hex, "event_ts": now, "event_type": event_type,
+            "actor": actor, "run_id": run_id}
+
+
 def _record(f, c: Contract, res, now, run_id, prior: dict | None) -> dict:
-    return {
-        "file_path": f.path, "sha256": f.sha256, "source": f.source, "file_name": Path(f.path).name,
-        "business_date": f.business_date, "size_bytes": f.size, "modified_epoch_ms": f.mtime_ms,
-        "completeness_mode": c.completeness_mode, "evidence_level": res.evidence_level,
-        "contract_version": c.version,
+    reason = "; ".join(res.reasons) or None
+    rec = _event({
+        "delivery_id": f.delivery_id, "file_path": f.path, "sha256": f.sha256, "source": f.source,
+        "file_name": Path(f.path).name, "business_date": f.business_date, "size_bytes": f.size,
+        "modified_epoch_ms": f.mtime_ms, "completeness_mode": c.completeness_mode,
+        "evidence_level": res.evidence_level, "contract_version": c.version,
         "claimed_records": f.claim.record_count if f.claim else None,
         "claimed_amount": f.claim.amount if f.claim else None,
         "measured_records": f.rows, "measured_amount": f.amount,
-        "status": res.status, "reason": "; ".join(res.reasons) or None, "duplicate_of": res.duplicate_of,
+        "status": res.status, "reason": reason, "duplicate_of": res.duplicate_of,
         "first_seen_ts": prior["first_seen_ts"] if prior else now,
-        "last_checked_ts": now, "run_id": run_id,
-        "changed": prior is None or (prior["status"], prior["reason"]) != (res.status, "; ".join(res.reasons) or None),
-    }
+    }, now, run_id)
+    rec["changed"] = prior is None or (prior["status"], prior["reason"]) != (res.status, reason)
+    return rec
+
+
+def reconcile(known: KnownState, contracts: dict[str, Contract], now, run_id) -> list[dict]:
+    """Re-derive duplicate ownership from ALL state. Repairs races between overlapping runs.
+
+    Two runs that each saw only one of two identical files may both have released theirs.
+    The earliest (first_seen_ts, delivery_id) stays canonical; any later OK copy is demoted.
+    Operator decisions (RELEASED_MANUAL) are never touched.
+    """
+    out = []
+    for (source, _sha), holders in list(known.by_hash.items()):
+        ordered = sorted(holders, key=lambda r: (r["first_seen_ts"], r["delivery_id"]))
+        if len(ordered) < 2:
+            continue
+        canon = ordered[0]
+        for r in ordered[1:]:
+            if r["status"] != OK:
+                continue
+            if canon["business_date"] == r["business_date"]:
+                status, why = DUPLICATE, f"reconciled: identical bytes already received as {canon['delivery_id']}"
+            elif contracts[source].allow_repeated_content:
+                continue
+            else:
+                status = REPEATED_CONTENT
+                why = (f"reconciled: identical bytes already received as {canon['delivery_id']} "
+                       f"for business date {canon['business_date']}")
+            ev = _event({k: v for k, v in r.items() if k not in ("event_id", "event_ts", "event_type", "actor",
+                                                               "run_id", "changed")},
+                        now, run_id, "RECONCILED")
+            ev.update(status=status, reason=why, duplicate_of=canon["delivery_id"], changed=True)
+            known.add(ev)
+            out.append(ev)
+    return out
 
 
 def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contract] | None = None,
                      now: datetime | None = None, run_id: str = "local",
-                     calendar_from: date | None = None, calendar_to: date | None = None):
-    """Returns (records, missing). Records are manifest rows plus a `changed` flag."""
+                     calendar_from: date | None = None, calendar_to: date | None = None,
+                     verify_all: bool = False):
+    """Returns (events, missing). Persist only events with changed=True.
+
+    Default mode skips settled files whose size and modification time are unchanged. That is a
+    COST SHORTCUT, not a guarantee: an overwrite that preserves size and mtime is invisible to it.
+    verify_all=True re-hashes every file and is the guarantee; schedule it (weekly job).
+    """
     contracts = contracts or CONTRACTS
     now = now or datetime.now(timezone.utc)
     records: list[dict] = []
     for c in contracts.values():
         for path in list_files(root, c):
+            did = path.relative_to(root).as_posix()
             st = path.stat()
-            p = path.as_posix()
-            prior_rows = known.by_path.get(p, [])
-            if any(r["status"] in TERMINAL and r["size_bytes"] == st.st_size
-                   and r["modified_epoch_ms"] == int(st.st_mtime * 1000) for r in prior_rows):
-                continue  # unchanged and already settled: no re-read, no re-hash
+            mtime_ms = st.st_mtime_ns // 1_000_000
+            prior_rows = known.by_delivery.get(did, [])
+            if not verify_all and any(r["status"] in TERMINAL and r["size_bytes"] == st.st_size
+                                      and r["modified_epoch_ms"] == mtime_ms for r in prior_rows):
+                continue  # settled and metadata unchanged: no re-read, no re-hash
             f = inspect_file(path, c)
+            f.delivery_id = did
+            prior = known.lookup(did, f.sha256)
+            if prior and prior["status"] in OPERATOR_DECIDED:
+                continue  # a human decided; an automatic re-check must not overturn it
+            first_seen = prior["first_seen_ts"] if prior else now
             ctx = Context(
-                other_hashes_for_path={r["sha256"] for r in prior_rows if r["sha256"] != f.sha256},
-                hash_to_path=known.hash_to_path,
-                history_rows=known.history[c.source],
+                other_versions={r["sha256"] for r in prior_rows if r["sha256"] != f.sha256},
+                earlier_holder=known.earlier_holder(c.source, f.sha256, did, first_seen),
+                history_rows=known.history_before(c.source, f.business_date, did),
             )
-            rec = _record(f, c, evaluate(f, c, ctx), now, run_id, known.lookup(p, f.sha256))
+            rec = _record(f, c, evaluate(f, c, ctx), now, run_id, prior)
             known.add({k: v for k, v in rec.items() if k != "changed"})
             records.append(rec)
+
+    records.extend(reconcile(known, contracts, now, run_id))
 
     # Expected-file calendar: the failure no per-file check can see is a file that never came.
     arrived = {s: set(d) for s, d in known.arrived.items()}
@@ -118,8 +210,17 @@ def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contrac
     return records, missing
 
 
-def released_paths(known: KnownState) -> set[str]:
-    return {p for p, rows in known.by_path.items() if any(r["status"] in RELEASED for r in rows)}
+def gate_versions(known: KnownState) -> set[tuple]:
+    """Reference implementation of ops.v_released_files, as (delivery_id, size_bytes, modified_epoch_ms).
+
+    Bronze rows carry _source_file, _file_size and _file_modified_ts, so silver can join on this
+    version identity without hashing rows. A delivery with an unresolved overwritten version is
+    blocked entirely, because bytes could be ambiguous if size and mtime ever collide.
+    """
+    blocked = {d for d, rs in known.by_delivery.items() if any(r["status"] == "OVERWRITE_HELD" for r in rs)}
+    return {(r["delivery_id"], r["size_bytes"], r["modified_epoch_ms"])
+            for rs in known.by_delivery.values() for r in rs
+            if r["status"] in RELEASED and r["delivery_id"] not in blocked}
 
 
-__all__ = ["OK", "KnownState", "evaluate_landing", "expected_dates", "list_files", "released_paths"]
+__all__ = ["KnownState", "evaluate_landing", "expected_dates", "gate_versions", "list_files", "reconcile"]

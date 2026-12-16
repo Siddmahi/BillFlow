@@ -38,6 +38,11 @@ class Contract:
     # An isolated bad value is a row problem (quarantine in silver). A whole column of bad
     # values means the type changed, which is a file problem. This is the boundary.
     max_bad_value_rate: float = 0.05
+    # Identical bytes with the SAME business date are always a re-send (DUPLICATE).
+    # Identical bytes with a DIFFERENT business date look like a stale resend and are held
+    # (REPEATED_CONTENT), unless this source can legitimately send identical snapshots
+    # (for example a zero-activity file). Set True only with business sign-off.
+    allow_repeated_content: bool = False
 
 
 CONTRACTS: dict[str, Contract] = {

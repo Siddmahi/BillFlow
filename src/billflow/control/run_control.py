@@ -1,8 +1,9 @@
 """File control job: verify every landed file, record the verdict, expose the gate.
 
 Hold-and-alert policy: a held file never fails this job and never blocks other files. The job
-succeeds, writes the verdict to ops.file_manifest, and prints what needs action. Alerting on
-ops.v_files_needing_action and ops.missing_files is wired up in the observability step.
+succeeds, appends events to ops.file_events (current state: ops.file_state), and prints what
+needs action. Alerting on ops.v_files_needing_action and ops.missing_files comes in the
+observability step. Overlapping runs are safe: writes are blind appends and reconcile() repairs races.
 
     python run_control.py --catalog billflow_dev [--src-path PATH] [--calendar-to 2026-11-30]
 """
@@ -36,6 +37,8 @@ def main(argv=None):
     ap.add_argument("--src-path")
     ap.add_argument("--calendar-from", type=date.fromisoformat)
     ap.add_argument("--calendar-to", type=date.fromisoformat, help="default: latest business date seen")
+    ap.add_argument("--verify-all", action="store_true",
+                    help="re-hash every file (the overwrite guarantee); schedule this weekly")
     ap.add_argument("--fail-on-hold", action="store_true", help="exit non-zero when files need action")
     a = ap.parse_args(argv)
 
@@ -49,13 +52,14 @@ def main(argv=None):
     ensure_tables(spark, a.catalog)
     known = KnownState(load_rows(spark, a.catalog))
     records, missing = evaluate_landing(root, known, now=now, run_id=run_id,
-                                        calendar_from=a.calendar_from, calendar_to=a.calendar_to)
-    persist(spark, a.catalog, records, missing, run_id, now)
+                                        calendar_from=a.calendar_from, calendar_to=a.calendar_to,
+                                        verify_all=a.verify_all)
+    appended = persist(spark, a.catalog, records, missing, run_id, now)
 
-    print(f"run {run_id}: evaluated {len(records)} files")
+    print(f"run {run_id}: evaluated {len(records)} files, appended {appended} events")
     for status, n in sorted(Counter(r["status"] for r in records).items()):
         print(f"  {status:17} {n}")
-    action = [r for r in records if r["status"] not in ("OK", "DUPLICATE")]
+    action = [r for r in records if r["changed"] and r["status"] not in ("OK", "DUPLICATE")]
     for r in action:
         print(f"ACTION NEEDED {r['status']:17} {r['file_name']}: {r['reason']}")
     for m in missing:

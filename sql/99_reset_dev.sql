@@ -6,9 +6,13 @@ DROP TABLE IF EXISTS billflow_dev.bronze.fundhouse_txn;
 DROP TABLE IF EXISTS billflow_dev.bronze.orders_txn;
 DROP TABLE IF EXISTS billflow_dev.bronze.positions_txn;
 DROP TABLE IF EXISTS billflow_dev.bronze.legacy_txn;
+DROP TABLE IF EXISTS billflow_dev.ops.file_events;
+DROP TABLE IF EXISTS billflow_dev.ops.missing_files;
+-- Step 4 originally used ops.file_manifest and ops.file_status_history. If you created them, drop them:
 DROP TABLE IF EXISTS billflow_dev.ops.file_manifest;
 DROP TABLE IF EXISTS billflow_dev.ops.file_status_history;
-DROP TABLE IF EXISTS billflow_dev.ops.missing_files;
+DROP VIEW IF EXISTS billflow_dev.ops.v_released_files;
+DROP VIEW IF EXISTS billflow_dev.ops.v_files_needing_action;
 
 -- Python cell (not SQL):
 -- dbutils.fs.rm("/Volumes/billflow_dev/ops/checkpoints/bronze", True)

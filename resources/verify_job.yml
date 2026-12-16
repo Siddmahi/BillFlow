@@ -1,0 +1,22 @@
+# Weekly full verification: re-hash every landed file. The default control run skips settled
+# files whose size and mtime are unchanged (a cost shortcut). This job is the guarantee that an
+# in-place overwrite, even one that preserved size and mtime, is eventually detected.
+resources:
+  jobs:
+    billflow_file_verify:
+      name: billflow_file_verify
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 0 3 ? * SUN"
+        timezone_id: UTC
+        pause_status: PAUSED          # enable in prod
+      tasks:
+        - task_key: verify_all
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/billflow/control/run_control.py
+            parameters: ["--catalog", "${var.catalog}", "--src-path", "${workspace.file_path}/src", "--verify-all"]
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"

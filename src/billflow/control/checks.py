@@ -24,7 +24,8 @@ OK = "OK"
 AWAITING_CONTROL = "AWAITING_CONTROL"   # evidence not here yet (no .ctl / _SUCCESS): wait, do not release
 INCOMPLETE = "INCOMPLETE"               # truncated, corrupt, unreadable or hash differs from the sender's
 DUPLICATE = "DUPLICATE"                 # same bytes already received under another name
-OVERWRITE_HELD = "OVERWRITE_HELD"       # a known path now holds different bytes
+OVERWRITE_HELD = "OVERWRITE_HELD"       # a known delivery now holds different bytes
+REPEATED_CONTENT = "REPEATED_CONTENT"   # identical bytes already received for a different business date
 SCHEMA_VIOLATION = "SCHEMA_VIOLATION"
 COUNT_MISMATCH = "COUNT_MISMATCH"
 ANOMALY = "ANOMALY"                     # volume far from normal: a human looks before billing
@@ -63,6 +64,7 @@ class Facts:
     claim: Claim | None = None
     control_present: bool = False      # .ctl for SIDECAR, _SUCCESS for MARKER
     trailer_present: bool = False
+    delivery_id: str = ""
 
 
 @dataclass
@@ -75,8 +77,8 @@ class Result:
 
 @dataclass
 class Context:
-    other_hashes_for_path: set = field(default_factory=set)
-    hash_to_path: dict = field(default_factory=dict)
+    other_versions: set = field(default_factory=set)   # other content hashes seen for this delivery_id
+    earlier_holder: tuple | None = None                # (delivery_id, business_date) of the earliest identical content
     history_rows: list = field(default_factory=list)
 
 
@@ -228,7 +230,7 @@ def _read_control(path: Path, c: Contract, f: Facts) -> None:
 def inspect_file(path: Path, c: Contract) -> Facts:
     st = path.stat()
     f = Facts(path.as_posix(), c.source, business_date_from_path(path), st.st_size,
-              sha256_file(path), int(st.st_mtime * 1000))
+              sha256_file(path), st.st_mtime_ns // 1_000_000)
     try:
         if c.fmt == "delimited":
             _inspect_delimited(path, c, f)
@@ -302,12 +304,17 @@ def evaluate(f: Facts, c: Contract, ctx: Context) -> Result:
         return res(INCOMPLETE, "trailer record missing, file may be truncated")
     if f.claim and f.claim.sha256 and f.claim.sha256 != f.sha256:
         return res(INCOMPLETE, "hash differs from the sender's: truncated or corrupted in transit")
-    # 2 duplicate / overwrite
-    if ctx.other_hashes_for_path:
-        return res(OVERWRITE_HELD, "this path was seen before with different content; confirm with upstream")
-    original = ctx.hash_to_path.get(f.sha256)
-    if original and original != f.path:
-        return res(DUPLICATE, f"identical bytes already received as {original}", dup=original)
+    # 2 content identity (same bytes) and delivery identity (same name, different bytes)
+    if ctx.other_versions:
+        return res(OVERWRITE_HELD, "this delivery was seen before with different content; confirm with upstream")
+    if ctx.earlier_holder:
+        holder, holder_date = ctx.earlier_holder
+        if holder_date == f.business_date:
+            return res(DUPLICATE, f"identical bytes already received as {holder}", dup=holder)
+        if not c.allow_repeated_content:
+            return res(REPEATED_CONTENT,
+                       f"identical bytes already received as {holder} for business date {holder_date}",
+                       dup=holder)
     # 3 contract
     viol = contract_violations(f, c)
     if viol:

@@ -1,4 +1,5 @@
 """Step 4 scenarios, each one an interview question you should be able to answer."""
+import csv
 import dataclasses
 import fnmatch
 import json
@@ -212,3 +213,130 @@ def test_clean_generation_is_all_ok(tmp_path):
     by, missing, _ = run(tmp_path / "c" / "landing")
     assert {r["status"] for r in by.values()} == {"OK"} and missing == []
     shutil.rmtree(tmp_path / "c")
+
+
+# ---- design review: identity, overwrite, atomic transitions, gate identity, concurrency, scope ----
+from datetime import datetime, timezone
+
+from billflow.control.landing import gate_versions, reconcile
+from billflow.control.release import make_release_event
+
+T1, T2, T3 = (datetime(2026, 12, 1, h, tzinfo=timezone.utc) for h in (1, 2, 3))
+ORDERS_ONLY = {"orders": CONTRACTS["orders"]}
+
+
+def put(root: Path, rel: str, data: bytes) -> Path:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return p
+
+
+@pytest.fixture()
+def orders_bytes(landing) -> bytes:
+    return one(landing, "orders", "*20261102_001.json").read_bytes()
+
+
+def test_content_identity_vs_delivery_identity(tmp_path, orders_bytes):
+    """Issue 1: A and B are content duplicates under different names; C is different content."""
+    put(tmp_path, "orders/2026/11/02/orders_20261102_001.json", orders_bytes)             # A
+    put(tmp_path, "orders/2026/11/02/orders_20261102_002.json", orders_bytes)             # B same bytes
+    put(tmp_path, "orders/2026/11/02/orders_20261102_003.json", orders_bytes + b"\n")     # C different
+    recs, _ = evaluate_landing(tmp_path, KnownState(), ORDERS_ONLY, now=T1)
+    by = {r["file_name"]: r for r in recs}
+    assert by["orders_20261102_001.json"]["status"] == "OK"
+    assert by["orders_20261102_002.json"]["status"] == "DUPLICATE"
+    assert by["orders_20261102_002.json"]["duplicate_of"] == "orders/2026/11/02/orders_20261102_001.json"
+    assert by["orders_20261102_003.json"]["sha256"] != by["orders_20261102_001.json"]["sha256"]
+    assert by["orders_20261102_001.json"]["sha256"] == by["orders_20261102_002.json"]["sha256"]
+
+
+def test_identical_bytes_on_another_business_date_is_held_unless_allowed(tmp_path, orders_bytes):
+    put(tmp_path, "orders/2026/11/02/orders_20261102_001.json", orders_bytes)
+    put(tmp_path, "orders/2026/11/03/orders_20261103_001.json", orders_bytes)     # stale resend as a new day
+    recs, _ = evaluate_landing(tmp_path, KnownState(), ORDERS_ONLY, now=T1)
+    assert {r["file_name"]: r["status"] for r in recs}["orders_20261103_001.json"] == "REPEATED_CONTENT"
+    allowed = {"orders": dataclasses.replace(CONTRACTS["orders"], allow_repeated_content=True)}
+    recs, _ = evaluate_landing(tmp_path, KnownState(), allowed, now=T1)
+    assert {r["file_name"]: r["status"] for r in recs}["orders_20261103_001.json"] == "OK"
+
+
+def test_delivery_id_is_location_independent(landing, tmp_path):
+    a, _, _ = run(landing)
+    moved = tmp_path / "elsewhere"
+    shutil.copytree(landing, moved)
+    recs, _ = evaluate_landing(moved, KnownState())
+    assert {r["delivery_id"] for r in recs} == {r["delivery_id"] for r in a.values()}
+
+
+def test_overwrite_preserving_size_and_mtime_needs_verify_all(landing):
+    """Issue 2: metadata is a cost shortcut, never a guarantee. The stored hash plus a full re-hash is."""
+    _, _, known = run(landing)
+    f = one(landing, "orders", "*20261105_001.json")
+    st = f.stat()
+    changed = f.read_bytes().replace(b'"WEB"', b'"API"', 1)       # same length
+    assert len(changed) == st.st_size
+    f.write_bytes(changed)
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))              # restore the timestamp too
+    default, _ = evaluate_landing(landing, known)
+    assert f.name not in {r["file_name"] for r in default}        # the shortcut cannot see it
+    full, _ = evaluate_landing(landing, known, verify_all=True)
+    r = next(r for r in full if r["file_name"] == f.name)
+    assert r["status"] == "OVERWRITE_HELD" and r["changed"]
+
+
+def test_manual_release_is_one_event_with_guards(landing):
+    """Issue 3: a decision is one appended event, so there is no second table to disagree."""
+    by, _, known = run(landing)
+    held = by["orders_20261116_001.json"]
+    ev = make_release_event(held, "sidd", "business approved the venue column", T2)
+    assert ev["status"] == "RELEASED_MANUAL" and ev["event_type"] == "MANUAL" and "venue" in ev["reason"]
+    with pytest.raises(ValueError):
+        make_release_event(held, "sidd", "  ", T2)                       # reason is mandatory
+    with pytest.raises(ValueError):
+        make_release_event(by["orders_20261102_001.json"], "sidd", "x", T2)   # already settled
+    known.add(ev)
+    recs, _ = evaluate_landing(landing, known, verify_all=True)          # even a full re-check
+    assert "orders_20261116_001.json" not in {r["file_name"] for r in recs}  # must not overturn a human
+
+
+def test_gate_uses_file_version_identity(landing):
+    """Issue 4: the gate matches (delivery, size, mtime); an overwrite blocks the whole delivery."""
+    by, _, known = run(landing)
+    v1 = by["orders_20261105_001.json"]
+    key1 = (v1["delivery_id"], v1["size_bytes"], v1["modified_epoch_ms"])
+    assert key1 in gate_versions(known)
+    f = one(landing, "orders", "*20261105_001.json")
+    f.write_bytes(f.read_bytes() + b"\n\n")
+    os.utime(f, (f.stat().st_atime, f.stat().st_mtime + 9))
+    recs, _ = evaluate_landing(landing, known)
+    v2 = next(r for r in recs if r["file_name"] == f.name)
+    assert v2["status"] == "OVERWRITE_HELD"
+    assert key1 not in gate_versions(known)                              # ambiguity: blocked until resolved
+    known.add(make_release_event(v2, "sidd", "upstream confirmed this is the correction", T2))
+    key2 = (v2["delivery_id"], v2["size_bytes"], v2["modified_epoch_ms"])
+    assert key1 != key2 and {key1, key2} <= gate_versions(known)         # bronze rows now map to ONE version
+
+
+def test_overlapping_runs_converge(tmp_path, orders_bytes):
+    """Issue 5: two runs each saw only one of two identical files and both released theirs."""
+    a, b = tmp_path / "run1", tmp_path / "run2"
+    put(a, "orders/2026/11/02/orders_20261102_001.json", orders_bytes)
+    put(b, "orders/2026/11/02/orders_20261102_002.json", orders_bytes)
+    r1, _ = evaluate_landing(a, KnownState(), ORDERS_ONLY, now=T1, run_id="r1")
+    r2, _ = evaluate_landing(b, KnownState(), ORDERS_ONLY, now=T2, run_id="r2")
+    assert [r["status"] for r in r1 + r2] == ["OK", "OK"]                # the race: both released
+    merged = KnownState([{k: v for k, v in r.items() if k != "changed"} for r in r1 + r2])
+    fixes = reconcile(merged, ORDERS_ONLY, T3, "r3")
+    assert len(fixes) == 1 and fixes[0]["status"] == "DUPLICATE" and fixes[0]["file_name"] == "orders_20261102_002.json"
+    assert not reconcile(merged, ORDERS_ONLY, T3, "r4")                  # converged and idempotent
+
+
+def test_file_control_does_not_judge_business_correctness(landing):
+    """Issue 6: completeness is not correctness. A file full of business errors is still accepted."""
+    f = one(landing, "fundhouse", "*20261105_001.csv")
+    with f.open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert any(r["amount"] == "N/A" for r in rows) and any(r["client_id"] == "" for r in rows)
+    by, _, _ = run(landing)
+    assert by[f.name]["status"] == "OK"                                 # silver (Step 5) owns row-level validation
