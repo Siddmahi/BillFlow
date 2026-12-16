@@ -1,42 +1,56 @@
-"""Synthetic upstream feed generator for BillFlow.
+"""Synthetic upstream feed generator for BillFlow, driven by the feed registry.
 
-Writes four sources into a landing folder laid out exactly like the S3 billing bucket:
+Every feed in src/billflow/feeds/registry.yml is generated with the shape and the evidence its
+contract declares, laid out like the landing volumes:
 
-    <out>/landing/<source>/<yyyy>/<mm>/<dd>/<source>_<yyyymmdd>_<seq>.<ext>
-    <out>/landing/<source>/<yyyy>/<mm>/<dd>/<source>_<yyyymmdd>_<seq>.<ext>.ctl   (control file)
+    <out>/landing/<volume>/<feed path>/<yyyy>/<mm>/<dd>/<feed>_<yyyymmdd>_<seq>.<ext>
 
-Sources (all data is invented), each with a different completeness mode (how the sender
-proves the file is complete, see docs/STEP4_FILE_CONTROL.md):
-    fundhouse       csv, daily     fund transactions        SIDECAR  .ctl control file next to each file
-    orders          json lines     brokerage orders         NONE     data file only, no evidence at all
-    positions       pipe txt       weekly holdings          TRAILER  last record in the file = count + total
-    legacy_extract  parquet        monthly fee accruals     MARKER   _SUCCESS marker (we own this producer)
+How each completeness mode looks on disk (docs/STEP4_FILE_CONTROL.md):
+    SIDECAR        a .ctl JSON next to every data file (count, amount, sha256)
+    HEADER_FOOTER  first line  H|<business date>|<feed>   last line  T|<detail count>
+    MARKER         a _SUCCESS marker written last, carrying count, amount, sha256
+    CT_SEQUENCE    _SUCCESS also carries from_version / to_version; windows must chain
+    NONE           the data file and nothing else
 
-Injected anomalies (on by default, recorded in <out>/_truth/anomalies.json so later steps can be tested):
-    duplicate_file   one fundhouse file re-sent under a new name, same bytes          -> file-level dedup (A6)
-    resent_records   some orders repeated in the next day's file                       -> record-level dedup (A7)
-    late_rows        fundhouse rows whose trade_date is 3-6 days before the file date  -> late data (A8)
-    bad_rows         unparseable amount, missing client_id, negative BUY units         -> rescued data / quarantine (A5, B5)
-    unknown_client   rows for a client id not in the client master                     -> referential checks (B4)
-    schema_drift     orders gain a new `venue` field part-way through the period       -> schema evolution (A4)
+Planted problems (on by default, ground truth in <out>/_truth/anomalies.json):
+    duplicate_file     a fundhouse file re-sent under a new name, same bytes
+    resent_records     some orders repeated in the next day's file
+    late_rows          fundhouse rows dated 3-6 days before the file date
+    bad_rows           unparseable amount, missing client_id, negative BUY units
+    unknown_client     rows for a client id not in the client master
+    schema_drift       orders gain a `venue` field part-way through the period
+    stale_header       one posfeed_2 file whose header date is the previous day
+    unregistered_feed  files for posfeed_6, which the registry does not list
+    unmatched_file     posfeed_3 delivered as .txt.gz one day, which its glob ignores
+    ct_gap             one legacy_acct_master delivery never sent, but its versions were consumed
 
 Usage:
+    pip install -e .            # the generator reads the registry from the billflow package
     python -m generator.generate --start 2026-11-01 --days 30 --out ./data
+    python -m generator.generate --scale 50     # 50x more rows per file, for performance labs
     python -m generator.generate --no-anomalies
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import hashlib
 import io
 import json
 import random
 import shutil
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from billflow.contracts import Contract
+from billflow.control.landing import expected_dates
+from billflow.registry import load_registry
 
 FUNDS = ["GRW01", "INC02", "BAL03", "IDX04", "BND05", "EMK06"]
 INSTRUMENTS = ["EQ-ALPHA", "EQ-BRAVO", "EQ-CHARLIE", "ETF-DELTA", "BD-ECHO", "BD-FOXTROT"]
@@ -70,57 +84,42 @@ def make_clients(rng: random.Random, n: int) -> list[Client]:
 
 
 class Writer:
-    """Writes a data file plus a control (.ctl) file, and keeps the ground-truth log."""
+    """Writes data files with the evidence each feed's contract declares, and keeps the ground truth."""
 
     def __init__(self, out: Path):
         self.landing = out / "landing"
         self.truth_dir = out / "_truth"
         self.files: list[dict] = []
 
-    def path_for(self, source: str, d: date, seq: int, ext: str) -> Path:
-        p = self.landing / source / f"{d:%Y}" / f"{d:%m}" / f"{d:%d}" / f"{source}_{d:%Y%m%d}_{seq:03d}.{ext}"
+    def path_for(self, c: Contract, d: date, seq: int, ext: str, name: str | None = None) -> Path:
+        folder = self.landing / c.volume / (c.path or c.source)
+        p = folder / f"{d:%Y}" / f"{d:%m}" / f"{d:%d}" / (name or f"{c.source}_{d:%Y%m%d}_{seq:03d}.{ext}")
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
 
-    def write(self, path: Path, payload: bytes, source: str, business_date: date, records: int, amount: Decimal,
-              mode: str = "SIDECAR"):
+    def _claim(self, path: Path, d: date, records: int, amount: Decimal, **extra) -> dict:
+        return {"file_name": path.name, "business_date": d.isoformat(), "record_count": records,
+                "control_amount": str(amount), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), **extra}
+
+    def log(self, c: Contract, path: Path, claim: dict):
+        self.files.append({**claim, "source": c.source, "completeness_mode": c.completeness_mode,
+                           "path": str(path.relative_to(self.landing))})
+
+    def write(self, c: Contract, path: Path, payload: bytes, d: date, records: int, amount: Decimal, **extra):
+        """Write the data file, then the evidence its completeness mode calls for (always LAST)."""
         path.write_bytes(payload)
-        if mode == "SIDECAR":
-            self.write_ctl(path, source, business_date, records, amount)
-        else:
-            self.log(path, source, business_date, records, amount, mode)
-
-    def log(self, path: Path, source: str, business_date: date, records: int, amount: Decimal, mode: str):
-        self.files.append({
-            "file_name": path.name, "source": source, "business_date": business_date.isoformat(),
-            "record_count": records, "control_amount": str(amount),
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "completeness_mode": mode, "path": str(path.relative_to(self.landing)),
-        })
-
-    def write_marker(self, path: Path, source: str, business_date: date, records: int, amount: Decimal):
-        # _SUCCESS marker for a producer we own: written LAST, after the data file is complete.
-        # Plain Hadoop markers are empty; ours also carries counts so we can verify content.
-        marker = {
-            "file_name": path.name, "record_count": records, "control_amount": str(amount),
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        }
-        (path.parent / "_SUCCESS").write_text(json.dumps(marker))
-        self.log(path, source, business_date, records, amount, "MARKER")
-
-    def write_ctl(self, path: Path, source: str, business_date: date, records: int, amount: Decimal):
-        # The control file is how upstream tells us what it SENT. Reconciliation (B6) compares against it.
-        ctl = {
-            "file_name": path.name,
-            "source": source,
-            "business_date": business_date.isoformat(),
-            "record_count": records,
-            "control_amount": str(amount),
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        Path(str(path) + ".ctl").write_text(json.dumps(ctl, indent=2))
-        self.files.append({**ctl, "completeness_mode": "SIDECAR", "path": str(path.relative_to(self.landing))})
+        claim = self._claim(path, d, records, amount, **extra)
+        if c.completeness_mode == "SIDECAR":
+            # The control file is how upstream tells us what it SENT. Reconciliation (B6) compares against it.
+            Path(str(path) + ".ctl").write_text(json.dumps(
+                {**claim, "source": c.source, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")},
+                indent=2))
+        elif c.completeness_mode in ("MARKER", "CT_SEQUENCE"):
+            # A marker written last. Plain Hadoop markers are empty; producers we own also add counts.
+            (path.parent / "_SUCCESS").write_text(json.dumps(claim))
+        # HEADER_FOOTER: the evidence is inside the file. NONE: there is none.
+        self.log(c, path, claim)
+        return claim
 
 
 def fundhouse_rows(rng, clients, d, n, anomalies, truth):
@@ -205,63 +204,65 @@ def orders_rows(rng, clients, d, n, drift_from, anomalies, truth, carry):
     return rows, new_carry
 
 
-def positions_rows(rng, clients, d):
+
+def opsmonthly_rows(rng, d: date, n: int) -> list[dict]:
+    centers = ["OPS-NYC", "OPS-LDN", "OPS-SIN", "OPS-MUM"]
+    return [{"period": d.strftime("%Y-%m"), "cost_center": rng.choice(centers), "item": f"ADJ-{i:04d}",
+             "amount": float(money(rng.uniform(-5000, 25000)))} for i in range(n)]
+
+
+def posfeed_file(rng, clients, c: Contract, d: date, n: int, header_date: date) -> tuple[bytes, int, Decimal]:
+    """Header, detail records, footer. Detail columns follow the contract; positional, no column header."""
+    delim = c.delimiter
+    lines = [delim.join([c.header_tag, header_date.isoformat(), c.source.upper()])]
+    total = Decimal(0)
+    for _ in range(n):
+        cl = rng.choice(clients)
+        qty = rng.randint(10, 50000)
+        mv = money(qty * rng.uniform(5, 400))
+        total += mv
+        lines.append(delim.join([cl.client_id, cl.account_number, rng.choice(INSTRUMENTS), str(qty), str(mv), "USD"]))
+    lines.append(delim.join([c.footer_tag, str(n)]))
+    return ("\n".join(lines) + "\n").encode(), n, money(total)
+
+
+class ChangeTracker:
+    """Database-wide change-tracking version, advanced by every extract window (like CHANGE_TRACKING_CURRENT_VERSION)."""
+
+    def __init__(self, start: int = 1000):
+        self.last_to: dict[str, int] = {}
+        self.start = start
+
+    def next_window(self, rng, table: str) -> tuple[int, int]:
+        frm = self.last_to.get(table, self.start)
+        to = frm + rng.randint(5, 60)
+        self.last_to[table] = to
+        return frm, to
+
+
+def ct_rows(rng, clients, frm: int, to: int, n: int, d: date) -> list[dict]:
+    n = min(n, to - frm)
     rows = []
-    for c in clients:
-        for inst in rng.sample(INSTRUMENTS, k=2):
-            qty = rng.randint(10, 50000)
-            rows.append({
-                "as_of_date": d.isoformat(),
-                "client_id": c.client_id,
-                "account_number": c.account_number,
-                "instrument_id": inst,
-                "quantity": str(qty),
-                "market_value": str(money(qty * rng.uniform(5, 400))),
-                "currency": "USD",
-            })
-    return rows
-
-
-def write_pipe(rows) -> bytes:
-    cols = list(rows[0].keys())
-    lines = ["|".join(cols)] + ["|".join(str(r[c]) for c in cols) for r in rows]
-    # Trailer record, as in mainframe-style feeds: TRAILER|record count|total market value.
-    lines.append(f"TRAILER|{len(rows)}|{control_amount(rows, 'market_value')}")
-    return ("\n".join(lines) + "\n").encode()
-
-
-def legacy_rows(rng, clients, period_end: date):
-    rows = []
-    for c in clients:
-        aum = money(rng.uniform(1e6, 5e8))
-        # monthly accrual = AUM * bps / 10_000 / 12
-        fee = money(aum * Decimal(c.fee_bps) / Decimal(10000) / Decimal(12))
+    for i in range(n):
         rows.append({
-            "accrual_id": f"AC-{period_end:%Y%m}-{c.client_id}",
-            "client_id": c.client_id,
-            "period_month": period_end.strftime("%Y-%m"),
-            "aum": aum,
-            "fee_bps": c.fee_bps,
-            "fee_amount": fee,
-            "updated_at": datetime(period_end.year, period_end.month, period_end.day, 23, 0, tzinfo=timezone.utc),
+            "row_id": f"R-{d:%Y%m%d}-{i:05d}", "client_id": rng.choice(clients).client_id, "attr": rng.choice(["A", "B", "C"]),
+            "amount": money(rng.uniform(1, 9999)), "op": rng.choice(["I", "U", "U", "D"]),
+            "sys_change_version": rng.randint(frm + 1, to),   # versions fall INSIDE the window (from, to]
+            "updated_at": datetime(d.year, d.month, d.day, 22, 0, tzinfo=timezone.utc),
         })
     return rows
 
 
-def write_parquet(rows, path: Path) -> bool:
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-    except ImportError:
-        print("pyarrow not installed: skipping legacy_extract parquet (pip install pyarrow)")
-        return False
+def write_ct_parquet(rows: list[dict], path: Path, c: Contract) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     schema = pa.schema([
-        ("accrual_id", pa.string()), ("client_id", pa.string()), ("period_month", pa.string()),
-        ("aum", pa.decimal128(18, 2)), ("fee_bps", pa.int32()), ("fee_amount", pa.decimal128(18, 2)),
+        ("row_id", pa.string()), ("client_id", pa.string()), ("attr", pa.string()),
+        ("amount", pa.decimal128(18, 2)), ("op", pa.string()), ("sys_change_version", pa.int64()),
         ("updated_at", pa.timestamp("us", tz="UTC")),
     ])
     pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
-    return True
 
 
 def write_client_master(out: Path, clients: list[Client]):
@@ -275,8 +276,9 @@ def write_client_master(out: Path, clients: list[Client]):
 
 
 def generate(start: date, days: int, out: Path, seed: int = 42, clients_n: int = 25,
-             rows_per_day: int = 200, anomalies: bool = True) -> dict:
+             scale: float = 1.0, anomalies: bool = True) -> dict:
     rng = random.Random(seed)
+    feeds = load_registry()
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -284,44 +286,87 @@ def generate(start: date, days: int, out: Path, seed: int = 42, clients_n: int =
     write_client_master(out, clients)
     w = Writer(out)
     truth = {k: 0 for k in ["late_rows", "bad_rows", "unknown_client", "resent_records"]}
-    truth.update({"duplicate_file": None, "schema_drift_from": None})
-    truth["completeness_modes"] = {
-        "fundhouse": "SIDECAR", "orders": "NONE", "positions": "TRAILER", "legacy_extract": "MARKER",
-    }
+    truth.update({"duplicate_file": None, "schema_drift_from": None, "stale_header": None,
+                  "unregistered_feed": None, "unmatched_file": None, "ct_gap": None})
+    truth["completeness_modes"] = {n: c.completeness_mode for n, c in feeds.items()}
     drift_from = start + timedelta(days=days // 2) if anomalies else None
     truth["schema_drift_from"] = drift_from.isoformat() if drift_from else None
-    carry: list[dict] = []
-    dup_done = False
+    carry: dict[str, list[dict]] = {}
+    ct = ChangeTracker()
+    planted: set[str] = set()
+
+    def rows_for(c: Contract) -> int:
+        return max(5, int(c.synthetic.get("rows", 50) * scale))
 
     for k in range(days):
         d = start + timedelta(days=k)
-        if d.weekday() < 5:  # business days only for transaction feeds
-            fh = fundhouse_rows(rng, clients, d, rows_per_day, anomalies, truth)
-            p = w.path_for("fundhouse", d, 1, "csv")
-            w.write(p, write_csv(fh), "fundhouse", d, len(fh), control_amount(fh))
-            if anomalies and not dup_done and k >= 2:
-                # Upstream re-sends the same file with a new sequence number (same bytes).
-                dup = w.path_for("fundhouse", d, 2, "csv")
-                shutil.copyfile(p, dup)
-                w.write_ctl(dup, "fundhouse", d, len(fh), control_amount(fh))
-                truth["duplicate_file"] = {"original": p.name, "resent_as": dup.name}
-                dup_done = True
+        # Planted dates: a quarter of the way in, so every feed has history before and after.
+        plant_day = start + timedelta(days=max(3, days // 4))
+        for c in feeds.values():
+            if d not in expected_dates(c.cadence, d, d):
+                continue
+            kind = c.synthetic.get("kind")
+            n = rows_for(c)
 
-            orders, carry = orders_rows(rng, clients, d, rows_per_day // 2, drift_from, anomalies, truth, carry)
-            p = w.path_for("orders", d, 1, "json")
-            payload = ("\n".join(json.dumps(r) for r in orders) + "\n").encode()  # JSON Lines
-            w.write(p, payload, "orders", d, len(orders), control_amount(orders, "commission"), mode="NONE")
+            if kind == "fundhouse":
+                fh = fundhouse_rows(rng, clients, d, n, anomalies and c.source == "fundhouse", truth)
+                p = w.path_for(c, d, 1, "csv")
+                w.write(c, p, write_csv(fh), d, len(fh), control_amount(fh))
+                if anomalies and c.source == "fundhouse" and "dup" not in planted and d >= plant_day:
+                    # Upstream re-sends the same file with a new sequence number (same bytes).
+                    dup = w.path_for(c, d, 2, "csv")
+                    shutil.copyfile(p, dup)
+                    w.write(c, dup, p.read_bytes(), d, len(fh), control_amount(fh))
+                    truth["duplicate_file"] = {"original": p.name, "resent_as": dup.name}
+                    planted.add("dup")
 
-        if d.weekday() == 4:  # weekly positions on Fridays
-            pos = positions_rows(rng, clients, d)
-            p = w.path_for("positions", d, 1, "txt")
-            w.write(p, write_pipe(pos), "positions", d, len(pos), control_amount(pos, "market_value"), mode="TRAILER")
+            elif kind == "orders":
+                rows, carry[c.source] = orders_rows(rng, clients, d, n, drift_from, anomalies, truth,
+                                                    carry.get(c.source, []))
+                p = w.path_for(c, d, 1, "json")
+                w.write(c, p, ("\n".join(json.dumps(r) for r in rows) + "\n").encode(), d, len(rows),
+                        control_amount(rows, "commission"))
 
-        if (d + timedelta(days=1)).month != d.month:  # month end: legacy extract (path 2)
-            acc = legacy_rows(rng, clients, d)
-            p = w.path_for("legacy_extract", d, 1, "parquet")
-            if write_parquet(acc, p):
-                w.write_marker(p, "legacy_extract", d, len(acc), control_amount(acc, "fee_amount"))
+            elif kind == "opsmonthly":
+                rows = opsmonthly_rows(rng, d, n)
+                p = w.path_for(c, d, 1, "json")
+                w.write(c, p, ("\n".join(json.dumps(r) for r in rows) + "\n").encode(), d, len(rows),
+                        control_amount(rows))
+
+            elif kind == "posfeed":
+                header_date = d
+                if anomalies and c.source == "posfeed_2" and "stale" not in planted and d >= plant_day:
+                    header_date = d - timedelta(days=1)       # yesterday's file filed under today
+                    truth["stale_header"] = {"feed": c.source, "business_date": d.isoformat()}
+                    planted.add("stale")
+                if anomalies and c.source == "posfeed_3" and "gz" not in planted and d >= plant_day:
+                    gz = w.path_for(c, d, 1, "txt.gz")         # compressed: the *.txt glob will not match
+                    gz.write_bytes(b"\x1f\x8b not really gzip, the point is the extension")
+                    truth["unmatched_file"] = {"feed": c.source, "file": gz.name}
+                    planted.add("gz")
+                    continue
+                payload, cnt, amt = posfeed_file(rng, clients, c, d, n, header_date)
+                p = w.path_for(c, d, 1, "txt")
+                w.write(c, p, payload, d, cnt, amt)
+                if anomalies and "unreg" not in planted and c.source == "posfeed_5" and d >= plant_day:
+                    # Member 6 appears upstream but nobody registered it.
+                    ghost = dataclasses.replace(c, source="posfeed_6", path="posfeed/posfeed_6")
+                    payload, cnt, amt = posfeed_file(rng, clients, ghost, d, n, d)
+                    w.path_for(ghost, d, 1, "txt").write_bytes(payload)
+                    truth["unregistered_feed"] = {"feed": "posfeed_6", "business_date": d.isoformat()}
+                    planted.add("unreg")
+
+            elif kind == "ct_parquet":
+                frm, to = ct.next_window(rng, c.source)
+                if anomalies and c.source == "legacy_acct_master" and "gap" not in planted and d >= plant_day:
+                    truth["ct_gap"] = {"feed": c.source, "skipped_business_date": d.isoformat(),
+                                       "window": [frm, to]}
+                    planted.add("gap")
+                    continue      # the extract for this window was never delivered
+                rows = ct_rows(rng, clients, frm, to, n, d)
+                p = w.path_for(c, d, 1, "parquet")
+                write_ct_parquet(rows, p, c)
+                w.write(c, p, p.read_bytes(), d, len(rows), control_amount(rows), from_version=frm, to_version=to)
 
     w.truth_dir.mkdir(parents=True, exist_ok=True)
     (w.truth_dir / "anomalies.json").write_text(json.dumps(truth, indent=2))
@@ -336,10 +381,10 @@ def main(argv=None):
     ap.add_argument("--out", default="data", type=Path)
     ap.add_argument("--seed", default=42, type=int)
     ap.add_argument("--clients", default=25, type=int)
-    ap.add_argument("--rows-per-day", default=200, type=int)
+    ap.add_argument("--scale", default=1.0, type=float, help="multiplies rows per file (performance labs)")
     ap.add_argument("--no-anomalies", action="store_true")
     a = ap.parse_args(argv)
-    res = generate(a.start, a.days, a.out, a.seed, a.clients, a.rows_per_day, not a.no_anomalies)
+    res = generate(a.start, a.days, a.out, a.seed, a.clients, a.scale, not a.no_anomalies)
     print(f"Wrote {res['files']} files to {a.out}/landing")
     print("Injected anomalies:", json.dumps(res["truth"], indent=2))
 

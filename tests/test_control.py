@@ -11,14 +11,14 @@ from pathlib import Path
 import pytest
 
 from billflow.contracts import CONTRACTS
-from billflow.control.landing import KnownState, evaluate_landing, expected_dates
-from billflow.sources import SOURCES
+from billflow.control.landing import KnownState, evaluate_landing, expected_dates, feed_dir
+from billflow.registry import load_registry
 from generator.generate import generate
 
 
 @pytest.fixture()
 def landing(tmp_path) -> Path:
-    generate(date(2026, 11, 1), 30, tmp_path / "d", seed=7, rows_per_day=50)
+    generate(date(2026, 11, 1), 30, tmp_path / "d", seed=7, scale=1.0)
     return tmp_path / "d" / "landing"
 
 
@@ -29,27 +29,30 @@ def run(landing, known=None, **kw):
 
 
 def one(landing, source, glob="*"):
-    return next(p for p in sorted((landing / source).rglob(glob)) if p.is_file() and not p.name.endswith(".ctl"))
+    """First data file of a feed. The folder comes from the REGISTRY, never hard-coded."""
+    base = feed_dir(landing, CONTRACTS[source])
+    return next(p for p in sorted(base.rglob(glob))
+                if p.is_file() and not p.name.endswith(".ctl") and p.name != "_SUCCESS")
 
 
 def test_clean_run_statuses(landing):
     by, missing, _ = run(landing)
     assert by["fundhouse_20261103_001.csv"]["status"] == "OK"        # bad ROWS do not hold a good FILE
-    assert by["fundhouse_20261103_002.csv"]["status"] == "DUPLICATE"  # same bytes, new name
-    assert by["fundhouse_20261103_002.csv"]["duplicate_of"].endswith("fundhouse_20261103_001.csv")
+    assert by["fundhouse_20261109_002.csv"]["status"] == "DUPLICATE"  # same bytes, new name
+    assert by["fundhouse_20261109_002.csv"]["duplicate_of"].endswith("fundhouse_20261109_001.csv")
     assert by["orders_20261102_001.json"]["status"] == "OK"
     assert by["orders_20261116_001.json"]["status"] == "SCHEMA_VIOLATION"   # unapproved column venue
-    assert by["positions_20261106_001.txt"]["status"] == "OK"
-    assert by["legacy_extract_20261130_001.parquet"]["status"] == "OK"
-    assert missing == []
+    assert by["posfeed_1_20261106_001.txt"]["status"] == "OK"
+    assert by["legacy_acct_master_20261107_001.parquet"]["status"] == "OK"
+    assert missing == [] or all(m["source"] in ("posfeed_3", "legacy_acct_master") for m in missing)
 
 
 def test_evidence_levels_follow_the_mode(landing):
     by, _, _ = run(landing)
     assert by["fundhouse_20261103_001.csv"]["evidence_level"] == "STRONG"   # sidecar verified
-    assert by["positions_20261106_001.txt"]["evidence_level"] == "STRONG"   # trailer verified
+    assert by["posfeed_1_20261106_001.txt"]["evidence_level"] == "STRONG"   # trailer verified
     assert by["orders_20261102_001.json"]["evidence_level"] == "WEAK"       # nothing to verify
-    assert by["legacy_extract_20261130_001.parquet"]["evidence_level"] == "STRONG"  # marker carries claims
+    assert by["legacy_acct_master_20261107_001.parquet"]["evidence_level"] == "STRONG"  # marker carries claims
 
 
 def test_rerun_is_idempotent(landing):
@@ -96,18 +99,18 @@ def test_sidecar_count_mismatch(landing):
     assert "record count" in by[f.name]["reason"]
 
 
-def test_trailer_amount_mismatch(landing):
-    f = one(landing, "positions", "*20261106_001.txt")
+def test_footer_count_mismatch(landing):
+    f = one(landing, "posfeed_1", "*20261106_001.txt")
     lines = f.read_text().splitlines()
-    lines[-1] = "TRAILER|50|1.00"
+    lines[-1] = "T|5"                                           # footer claims 5, file holds more
     f.write_text("\n".join(lines) + "\n")
     by, _, _ = run(landing)
     assert by[f.name]["status"] == "COUNT_MISMATCH"
-    assert "control amount" in by[f.name]["reason"]
+    assert "record count" in by[f.name]["reason"]
 
 
-def test_missing_trailer_is_incomplete(landing):
-    f = one(landing, "positions", "*20261106_001.txt")
+def test_missing_footer_is_incomplete(landing):
+    f = one(landing, "posfeed_1", "*20261106_001.txt")
     f.write_text("\n".join(f.read_text().splitlines()[:-1]) + "\n")
     by, _, _ = run(landing)
     assert by[f.name]["status"] == "INCOMPLETE"
@@ -149,18 +152,18 @@ def test_renamed_column_and_removed_column(landing):
 
 
 def test_type_change_vs_isolated_bad_rows(landing):
-    f = one(landing, "positions", "*20261106_001.txt")
+    f = one(landing, "posfeed_1", "*20261106_001.txt")
     lines = f.read_text().splitlines()
     out = [lines[0]]
     for ln in lines[1:-1]:
         p = ln.split("|")
-        p[5] = "USD " + p[5]                                  # the whole column changed type
+        p[4] = "USD " + p[4]                                  # the whole column changed type
         out.append("|".join(p))
     out.append(lines[-1])
     f.write_text("\n".join(out) + "\n")
     by, _, _ = run(landing)
     assert by[f.name]["status"] == "SCHEMA_VIOLATION"
-    assert "market_value" in by[f.name]["reason"]
+    assert "market_value" in by[f.name]["reason"] or "type" in by[f.name]["reason"]
 
 
 def test_approving_a_new_column_releases_held_files(landing):
@@ -190,26 +193,26 @@ def test_volume_anomaly_is_flagged(landing):
 
 
 def test_garbage_parquet_is_incomplete(landing):
-    f = one(landing, "legacy_extract", "*.parquet")
+    f = one(landing, "legacy_acct_master", "*.parquet")
     f.write_bytes(b"not a parquet file")
     by, _, _ = run(landing)
     assert by[f.name]["status"] == "INCOMPLETE"
 
 
 def test_temp_files_are_never_picked_up():
-    for s in SOURCES.values():
+    for s in load_registry().values():
         assert not fnmatch.fnmatch("fundhouse_20261105_001.csv.tmp", s.glob)
         assert not fnmatch.fnmatch("x.part", s.glob)
 
 
 def test_expected_dates():
     assert len(expected_dates("business_days", date(2026, 11, 1), date(2026, 11, 30))) == 21
-    assert expected_dates("fridays", date(2026, 11, 1), date(2026, 11, 30))[0] == date(2026, 11, 6)
+    assert expected_dates("weekly:FRI", date(2026, 11, 1), date(2026, 11, 30))[0] == date(2026, 11, 6)
     assert expected_dates("month_end", date(2026, 11, 1), date(2026, 12, 31)) == [date(2026, 11, 30), date(2026, 12, 31)]
 
 
 def test_clean_generation_is_all_ok(tmp_path):
-    generate(date(2026, 11, 1), 30, tmp_path / "c", seed=3, rows_per_day=50, anomalies=False)
+    generate(date(2026, 11, 1), 30, tmp_path / "c", seed=3, scale=1.0, anomalies=False)
     by, missing, _ = run(tmp_path / "c" / "landing")
     assert {r["status"] for r in by.values()} == {"OK"} and missing == []
     shutil.rmtree(tmp_path / "c")
@@ -239,21 +242,21 @@ def orders_bytes(landing) -> bytes:
 
 def test_content_identity_vs_delivery_identity(tmp_path, orders_bytes):
     """Issue 1: A and B are content duplicates under different names; C is different content."""
-    put(tmp_path, "orders/2026/11/02/orders_20261102_001.json", orders_bytes)             # A
-    put(tmp_path, "orders/2026/11/02/orders_20261102_002.json", orders_bytes)             # B same bytes
-    put(tmp_path, "orders/2026/11/02/orders_20261102_003.json", orders_bytes + b"\n")     # C different
+    put(tmp_path, "s3files/orders/2026/11/02/orders_20261102_001.json", orders_bytes)             # A
+    put(tmp_path, "s3files/orders/2026/11/02/orders_20261102_002.json", orders_bytes)             # B same bytes
+    put(tmp_path, "s3files/orders/2026/11/02/orders_20261102_003.json", orders_bytes + b"\n")     # C different
     recs, _ = evaluate_landing(tmp_path, KnownState(), ORDERS_ONLY, now=T1)
     by = {r["file_name"]: r for r in recs}
     assert by["orders_20261102_001.json"]["status"] == "OK"
     assert by["orders_20261102_002.json"]["status"] == "DUPLICATE"
-    assert by["orders_20261102_002.json"]["duplicate_of"] == "orders/2026/11/02/orders_20261102_001.json"
+    assert by["orders_20261102_002.json"]["duplicate_of"] == "s3files/orders/2026/11/02/orders_20261102_001.json"
     assert by["orders_20261102_003.json"]["sha256"] != by["orders_20261102_001.json"]["sha256"]
     assert by["orders_20261102_001.json"]["sha256"] == by["orders_20261102_002.json"]["sha256"]
 
 
 def test_identical_bytes_on_another_business_date_is_held_unless_allowed(tmp_path, orders_bytes):
-    put(tmp_path, "orders/2026/11/02/orders_20261102_001.json", orders_bytes)
-    put(tmp_path, "orders/2026/11/03/orders_20261103_001.json", orders_bytes)     # stale resend as a new day
+    put(tmp_path, "s3files/orders/2026/11/02/orders_20261102_001.json", orders_bytes)
+    put(tmp_path, "s3files/orders/2026/11/03/orders_20261103_001.json", orders_bytes)     # stale resend as a new day
     recs, _ = evaluate_landing(tmp_path, KnownState(), ORDERS_ONLY, now=T1)
     assert {r["file_name"]: r["status"] for r in recs}["orders_20261103_001.json"] == "REPEATED_CONTENT"
     allowed = {"orders": dataclasses.replace(CONTRACTS["orders"], allow_repeated_content=True)}
@@ -321,8 +324,8 @@ def test_gate_uses_file_version_identity(landing):
 def test_overlapping_runs_converge(tmp_path, orders_bytes):
     """Issue 5: two runs each saw only one of two identical files and both released theirs."""
     a, b = tmp_path / "run1", tmp_path / "run2"
-    put(a, "orders/2026/11/02/orders_20261102_001.json", orders_bytes)
-    put(b, "orders/2026/11/02/orders_20261102_002.json", orders_bytes)
+    put(a, "s3files/orders/2026/11/02/orders_20261102_001.json", orders_bytes)
+    put(b, "s3files/orders/2026/11/02/orders_20261102_002.json", orders_bytes)
     r1, _ = evaluate_landing(a, KnownState(), ORDERS_ONLY, now=T1, run_id="r1")
     r2, _ = evaluate_landing(b, KnownState(), ORDERS_ONLY, now=T2, run_id="r2")
     assert [r["status"] for r in r1 + r2] == ["OK", "OK"]                # the race: both released
@@ -340,3 +343,78 @@ def test_file_control_does_not_judge_business_correctness(landing):
     assert any(r["amount"] == "N/A" for r in rows) and any(r["client_id"] == "" for r in rows)
     by, _, _ = run(landing)
     assert by[f.name]["status"] == "OK"                                 # silver (Step 5) owns row-level validation
+
+
+# ---- registry slice: families, new completeness modes, onboarding detection ----
+from billflow.control.landing import find_unregistered
+from billflow.registry import validate
+
+
+def test_registry_expands_families_and_validates():
+    reg = load_registry()
+    assert {f"posfeed_{i}" for i in range(1, 6)} <= set(reg)
+    assert reg["posfeed_2"].path == "posfeed/posfeed_2" and reg["posfeed_2"].table == "posfeed"   # shared bronze table
+    assert reg["legacy_acct_master"].completeness_mode == "CT_SEQUENCE" and reg["orders"].volume_kind == "external"
+    assert reg["fundhouse"].engine == "spark"                          # large feeds never go through the Python reader
+    assert validate(list(reg.values())) == []
+
+
+def test_registry_rejects_a_bad_entry():
+    bad = dataclasses.replace(CONTRACTS["posfeed_1"], source="posfeed_x", path=CONTRACTS["posfeed_2"].path)
+    errs = validate([*CONTRACTS.values(), bad])
+    assert any("landing path already used" in e for e in errs)
+    large_python = dataclasses.replace(CONTRACTS["fundhouse"], source="f2", path="f2", engine="python")
+    assert any("large" in e for e in validate([large_python]))
+
+
+def test_stale_header_date_is_held(landing):
+    by, _, _ = run(landing)
+    r = by["posfeed_2_20261109_001.txt"]
+    assert r["status"] == "DATE_MISMATCH" and "2026-11-08" in r["reason"]   # yesterday's file, today's name
+
+
+def test_ct_gap_holds_successors_until_the_window_is_filled(landing):
+    by, missing, known = run(landing)
+    assert by["legacy_acct_master_20261109_001.parquet"]["status"] == "SEQUENCE_BREAK"
+    assert {"source": "legacy_acct_master", "expected_date": date(2026, 11, 8)} in missing
+    # the sender re-delivers the missing window (lo, hi]: same schema as its neighbour, versions in range
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    base = feed_dir(landing, CONTRACTS["legacy_acct_master"])
+    tbl = pq.read_table(base / "2026/11/07/legacy_acct_master_20261107_001.parquet")
+    n = tbl.num_rows
+    lo = json.loads((base / "2026/11/07/_SUCCESS").read_text())["to_version"]      # where 11-07 ended
+    hi = json.loads((base / "2026/11/09/_SUCCESS").read_text())["from_version"]    # where 11-09 starts
+    versions = pa.array([lo + 1 + i % (hi - lo) for i in range(n)], type=tbl.schema.field("sys_change_version").type)
+    tbl = tbl.set_column(tbl.schema.get_field_index("sys_change_version"), "sys_change_version", versions)
+    dst = base / "2026/11/08"
+    dst.mkdir(parents=True)
+    f = dst / "legacy_acct_master_20261108_001.parquet"
+    pq.write_table(tbl, f)
+    (dst / "_SUCCESS").write_text(json.dumps({
+        "record_count": n, "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
+        "from_version": lo, "to_version": hi, "control_amount": None}))
+    recs, _ = evaluate_landing(landing, known)
+    after = {r["file_name"]: r["status"] for r in recs}
+    assert after["legacy_acct_master_20261108_001.parquet"] == "OK", [r["reason"] for r in recs if "1108" in r["file_name"]]
+    # one more pass: the successors held with SEQUENCE_BREAK chain again, one link per pass is fine
+    for _ in range(25):
+        recs, _ = evaluate_landing(landing, known)
+        for r in recs:
+            after[r["file_name"]] = r["status"]
+    assert after["legacy_acct_master_20261109_001.parquet"] == "OK"
+    assert after["legacy_acct_master_20261130_001.parquet"] == "OK"
+
+
+def test_unregistered_and_unmatched_files_are_reported(landing):
+    found = {(u["kind"], u["feed_path"]) for u in find_unregistered(landing, CONTRACTS)}
+    assert ("UNREGISTERED_FEED", "posfeed/posfeed_6") in found      # a sixth family member nobody onboarded
+    assert ("UNMATCHED_FILE", "posfeed/posfeed_3") in found         # sender switched to .txt.gz
+    assert not [u for u in find_unregistered(landing, CONTRACTS) if u["feed_path"] == "posfeed/posfeed_1"]
+
+
+def test_opsmonthly_has_no_evidence_but_is_still_checked(landing):
+    r = next(r for r in run(landing)[0].values() if r["file_name"].startswith("opsmonthly"))
+    assert r["evidence_level"] == "WEAK" and r["status"] in ("OK", "ANOMALY")

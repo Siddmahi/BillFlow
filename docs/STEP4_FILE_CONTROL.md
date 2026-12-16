@@ -71,7 +71,7 @@ Bronze rows carry `_source_file`, `_file_size` and `_file_modified_ts`. Silver j
 SELECT b.*
 FROM billflow_dev.bronze.fundhouse_txn b
 JOIN billflow_dev.ops.v_released_files r
-  ON r.delivery_id = regexp_extract(b._source_file, '/landing/files/(.*)$', 1)
+  ON r.delivery_id = regexp_extract(b._source_file, '/landing/(.*)$', 1)
  AND r.size_bytes = b._file_size
  AND r.modified_epoch_ms = unix_millis(b._file_modified_ts);
 ```
@@ -80,12 +80,14 @@ Corrected resends and historical versions get different (size, mtime) and differ
 
 ## Completeness modes
 
-| Source | Mode | Evidence |
+| Feed | Mode | Evidence |
 | --- | --- | --- |
-| fundhouse (csv) | SIDECAR | `.ctl` next to each file: count, amount, SHA-256 |
-| positions (pipe txt) | TRAILER | last record `TRAILER|count|total` |
-| legacy_extract (parquet) | MARKER | `_SUCCESS` written last, carrying count, amount, hash |
-| orders (json) | NONE | nothing: delivery contract, calendar, statistics |
+| fundhouse (csv, 3 GB class) | SIDECAR | `.ctl` next to each file: count, amount, SHA-256 |
+| posfeed_1..n (pipe txt, family) | HEADER_FOOTER | first line `H|date|feed`, last line `T|count`, inside the file |
+| legacy_* (parquet, CT tables) | CT_SEQUENCE | `_SUCCESS` carries `from_version`/`to_version`; windows must chain |
+| orders, opsmonthly (json) | NONE | nothing: delivery contract, calendar, statistics |
+
+See [STEP4B_FEED_REGISTRY.md](STEP4B_FEED_REGISTRY.md) for how these are declared per feed.
 
 Evidence level per file: STRONG (a claim was compared), MEDIUM (marker only), WEAK (nothing). It describes transmission evidence, not data quality.
 

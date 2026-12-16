@@ -26,14 +26,15 @@ def _bootstrap_path(argv: list[str]) -> None:
 
 _bootstrap_path(sys.argv)
 
-from billflow.control.landing import KnownState, evaluate_landing
+from billflow.control.landing import KnownState, evaluate_landing, find_unregistered
 from billflow.control.manifest import ensure_tables, load_rows, persist
+from billflow.registry import load_registry
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--catalog", required=True)
-    ap.add_argument("--landing-root", help="default: /Volumes/CATALOG/landing/files")
+    ap.add_argument("--landing-root", help="default: /Volumes/CATALOG/landing (volumes are folders under it)")
     ap.add_argument("--src-path")
     ap.add_argument("--calendar-from", type=date.fromisoformat)
     ap.add_argument("--calendar-to", type=date.fromisoformat, help="default: latest business date seen")
@@ -47,7 +48,7 @@ def main(argv=None):
     spark = SparkSession.builder.getOrCreate()
     now = datetime.now(timezone.utc)
     run_id = now.strftime("%Y%m%dT%H%M%SZ")
-    root = Path(a.landing_root or f"/Volumes/{a.catalog}/landing/files")
+    root = Path(a.landing_root or f"/Volumes/{a.catalog}/landing")
 
     ensure_tables(spark, a.catalog)
     known = KnownState(load_rows(spark, a.catalog))
@@ -64,6 +65,12 @@ def main(argv=None):
         print(f"ACTION NEEDED {r['status']:17} {r['file_name']}: {r['reason']}")
     for m in missing:
         print(f"ACTION NEEDED MISSING           {m['source']} {m['expected_date']}")
+    # Unknown or unmatched files never reach bronze, so nothing else would ever tell you.
+    unreg = find_unregistered(root, load_registry())
+    for u in unreg:
+        print(f"ACTION NEEDED {u['kind']:17} {u['volume']}/{u['feed_path']} ({u['files']} files, e.g. {u['example']})"
+              + (f"; looks like family '{u['family_hint']}'" if u["family_hint"] else ""))
+    missing = [*missing, *unreg]
     if (action or missing) and a.fail_on_hold:
         sys.exit(1)
 

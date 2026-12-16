@@ -18,14 +18,15 @@ EVENTS_DDL = """
     delivery_id STRING, file_path STRING, sha256 STRING, source STRING, file_name STRING,
     business_date DATE, size_bytes BIGINT, modified_epoch_ms BIGINT, completeness_mode STRING,
     evidence_level STRING, contract_version STRING, claimed_records BIGINT, claimed_amount DECIMAL(38,6),
-    measured_records BIGINT, measured_amount DECIMAL(38,6), status STRING, reason STRING,
+    claimed_from_version BIGINT, claimed_to_version BIGINT, measured_records BIGINT, measured_amount DECIMAL(38,6), status STRING, reason STRING,
     duplicate_of STRING, first_seen_ts TIMESTAMP
 """
 # Column order must match EVENTS_DDL (the DDL has commas inside DECIMAL(38,6), so it is listed by hand).
 EVENT_COLS = [
     "event_id", "event_ts", "event_type", "actor", "run_id", "delivery_id", "file_path", "sha256", "source",
     "file_name", "business_date", "size_bytes", "modified_epoch_ms", "completeness_mode", "evidence_level",
-    "contract_version", "claimed_records", "claimed_amount", "measured_records", "measured_amount", "status",
+    "contract_version", "claimed_records", "claimed_amount", "claimed_from_version", "claimed_to_version",
+    "measured_records", "measured_amount", "status",
     "reason", "duplicate_of", "first_seen_ts",
 ]
 MISSING_DDL = "source STRING, expected_date DATE, checked_ts TIMESTAMP, run_id STRING"
@@ -33,12 +34,13 @@ MISSING_DDL = "source STRING, expected_date DATE, checked_ts TIMESTAMP, run_id S
 
 def ensure_tables(spark, catalog: str) -> None:
     ops = f"{catalog}.ops"
+    COLS = ", ".join(EVENT_COLS)  # explicit list: portable SQL, no Databricks-only `* EXCEPT`
     spark.sql(f"CREATE TABLE IF NOT EXISTS {ops}.file_events ({EVENTS_DDL})")
     spark.sql(f"CREATE TABLE IF NOT EXISTS {ops}.missing_files ({MISSING_DDL})")
     spark.sql(f"""CREATE OR REPLACE VIEW {ops}.file_state AS
-                  SELECT * EXCEPT (rn) FROM (
-                    SELECT *, row_number() OVER (PARTITION BY delivery_id, sha256
-                                                 ORDER BY event_ts DESC, event_id DESC) AS rn
+                  SELECT {COLS} FROM (
+                    SELECT {COLS}, row_number() OVER (PARTITION BY delivery_id, sha256
+                                                      ORDER BY event_ts DESC, event_id DESC) AS rn
                     FROM {ops}.file_events) WHERE rn = 1""")
     # A delivery with an unresolved overwritten version is blocked entirely: we cannot tell which
     # bytes bronze holds if a path, size and mtime ever collide.

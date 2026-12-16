@@ -9,7 +9,8 @@ import argparse
 from collections import Counter
 from pathlib import Path
 
-from billflow.control.landing import KnownState, evaluate_landing
+from billflow.control.landing import KnownState, evaluate_landing, find_unregistered
+from billflow.registry import load_registry
 
 
 def main(argv=None):
@@ -25,6 +26,9 @@ def main(argv=None):
         print(f"{status:17} {n}")
     for m in missing:
         print(f"MISSING           {m['source']} {m['expected_date']}")
+    for u in find_unregistered(a.landing, load_registry()):
+        print(f"{u['kind']:17} {u['volume']}/{u['feed_path']} ({u['files']} files, e.g. {u['example']})"
+              + (f"; family '{u['family_hint']}'" if u["family_hint"] else ""))
 
 
 if __name__ == "__main__":

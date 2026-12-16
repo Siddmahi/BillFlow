@@ -64,7 +64,7 @@ Then open `data/` and answer these before moving on:
 
 1. Sign up for [Databricks Free Edition](https://www.databricks.com/learn/free-edition) and install the [Databricks CLI](https://docs.databricks.com/aws/en/dev-tools/cli/install).
 2. Run `sql/00_setup_catalog.sql` in the SQL editor.
-3. Upload the feeds: `databricks fs cp -r data/landing dbfs:/Volumes/billflow_dev/landing/files`
+3. Upload the feeds: `databricks fs cp -r data/landing dbfs:/Volumes/billflow_dev/landing`  (data/landing holds two volumes: `files` and `s3files`)
 4. Set your workspace host in `databricks.yml`, then `databricks bundle deploy -t dev` and `databricks bundle run billflow_bronze -t dev`.
 5. Prove it worked:
 

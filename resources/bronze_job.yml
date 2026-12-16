@@ -1,4 +1,5 @@
-# Ingestion job: bronze per source in parallel, then the file control task (D6).
+# Ingestion job: bronze per feed in parallel, then the file control task (D6). Four demo feeds, one per
+# landing pattern; slice 3 replaces this list with a plan task + for_each_task over the registry.
 resources:
   jobs:
     billflow_bronze:
@@ -19,28 +20,28 @@ resources:
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
             parameters: ["--catalog", "${var.catalog}", "--source", "orders", "--src-path", "${workspace.file_path}/src"]
-        - task_key: bronze_positions
+        - task_key: bronze_posfeed_1
           environment_key: default
           max_retries: 1
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
-            parameters: ["--catalog", "${var.catalog}", "--source", "positions", "--src-path", "${workspace.file_path}/src"]
-        - task_key: bronze_legacy_extract
+            parameters: ["--catalog", "${var.catalog}", "--source", "posfeed_1", "--src-path", "${workspace.file_path}/src"]
+        - task_key: bronze_legacy_acct_master
           environment_key: default
           max_retries: 1
           min_retry_interval_millis: 60000
           spark_python_task:
             python_file: ../src/billflow/bronze/ingest.py
-            parameters: ["--catalog", "${var.catalog}", "--source", "legacy_extract", "--src-path", "${workspace.file_path}/src"]
+            parameters: ["--catalog", "${var.catalog}", "--source", "legacy_acct_master", "--src-path", "${workspace.file_path}/src"]
         # Runs even if a bronze task failed (ALL_DONE): hold-and-alert, one bad feed must not
         # stop the control check of the other feeds.
         - task_key: file_control
           depends_on:
             - task_key: bronze_fundhouse
             - task_key: bronze_orders
-            - task_key: bronze_positions
-            - task_key: bronze_legacy_extract
+            - task_key: bronze_posfeed_1
+            - task_key: bronze_legacy_acct_master
           run_if: ALL_DONE
           environment_key: default
           spark_python_task:

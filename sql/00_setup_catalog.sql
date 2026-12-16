@@ -17,3 +17,9 @@ CREATE SCHEMA IF NOT EXISTS ops     COMMENT 'Manifests, run log, reconciliation,
 CREATE VOLUME IF NOT EXISTS landing.files     COMMENT 'Upstream feeds land here';
 CREATE VOLUME IF NOT EXISTS ops.checkpoints   COMMENT 'Auto Loader checkpoints and schema locations';
 CREATE VOLUME IF NOT EXISTS gold.outbox       COMMENT '.trn files waiting for delivery';
+
+-- Second landing volume for feeds that arrive via S3 (legacy extracts, orders, ops files).
+-- Dev: a managed volume stands in for it so everything runs on Free Edition.
+-- Real setup (step 18): CREATE EXTERNAL VOLUME landing.s3files LOCATION 's3://<your-bucket>/landing'
+-- over an external location; the registry entry says volume_kind: external, nothing else changes.
+CREATE VOLUME IF NOT EXISTS landing.s3files   COMMENT 'Feeds delivered through S3 (external volume in real setup)';

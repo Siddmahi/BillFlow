@@ -34,7 +34,7 @@ from billflow.sources import Source, get_source
 
 def paths(catalog: str, source: Source) -> dict:
     return {
-        "landing": f"/Volumes/{catalog}/landing/files/{source.name}/",
+        "landing": f"/Volumes/{catalog}/landing/{source.volume}/{source.path}/",
         # Checkpoint and schema location live in a volume, one folder per stream.
         "checkpoint": f"/Volumes/{catalog}/ops/checkpoints/bronze/{source.name}/",
         "schema": f"/Volumes/{catalog}/ops/checkpoints/bronze/{source.name}/_schema/",
@@ -48,20 +48,27 @@ def read_stream(spark, source: Source, p: dict):
     reader = (
         spark.readStream.format("cloudFiles")
         .option("cloudFiles.format", source.fmt)
-        # Auto Loader stores the inferred schema here and tracks its evolution (A4).
-        .option("cloudFiles.schemaLocation", p["schema"])
-        # Billing: a new column needs business approval. The stream FAILS on a column it has not
-        # seen, instead of silently adding it. To approve: update the contract (contracts.py),
-        # then reset the schema for that source. Retrying cannot fix this error (A4, A10).
-        .option("cloudFiles.schemaEvolutionMode", "failOnNewColumns")
-        # Values that do not fit the schema go to _rescued_data instead of being dropped (A5).
-        .option("cloudFiles.rescuedDataColumn", "_rescued_data")
-        # Only data files. Control files (.ctl) and _SUCCESS markers are handled separately.
+        # Only data files. Control files (.ctl) and _SUCCESS markers are handled by file control.
         .option("pathGlobFilter", source.glob)
-        # Directory listing is fine at this volume; switch to file events / notifications
-        # when the folder holds millions of files (A3).
-        .option("cloudFiles.useNotifications", "false")
+        # Directory listing is fine at hundreds of files per feed. External (S3) feeds with
+        # discovery: file_events use managed file events instead (A3), which needs an external
+        # location with file events enabled. Listing and events find the SAME files; events are
+        # just cheaper at scale and lower latency.
+        .option("cloudFiles.useManagedFileEvents" if source.use_file_events else "cloudFiles.useNotifications",
+                "true" if source.use_file_events else "false")
     )
+    if source.schema_checked:
+        reader = (
+            reader
+            # Auto Loader stores the inferred schema here and tracks its evolution (A4).
+            .option("cloudFiles.schemaLocation", p["schema"])
+            # Billing: a new column needs business approval. The stream FAILS on a column it has not
+            # seen instead of silently adding it. To approve: update the registry entry, then reset
+            # the schema for that feed. Retrying cannot fix this error (A4, A10).
+            .option("cloudFiles.schemaEvolutionMode", "failOnNewColumns")
+            # Values that do not fit the schema go to _rescued_data instead of being dropped (A5).
+            .option("cloudFiles.rescuedDataColumn", "_rescued_data")
+        )
     for k, v in source.options.items():
         reader = reader.option(k, v)
 

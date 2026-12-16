@@ -23,7 +23,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from billflow.contracts import CONTRACTS, Contract
+from billflow.contracts import CONTRACTS, CT_SEQUENCE, Contract
 from billflow.control.checks import (
     DUPLICATE,
     OK,
@@ -34,9 +34,8 @@ from billflow.control.checks import (
     TERMINAL,
     Context,
     evaluate,
-    inspect_file,
 )
-from billflow.sources import get_source
+from billflow.control.inspect_local import business_date_from_path, inspect_file
 
 OPERATOR_DECIDED = {RELEASED_MANUAL, SUPERSEDED}   # never overridden by an automatic re-check
 NOT_CANONICAL = {DUPLICATE, REPEATED_CONTENT}
@@ -83,24 +82,93 @@ class KnownState:
         return [r["measured_records"] for r in rows][-n:]
 
 
+    def prev_to_version(self, source: str, business_date, delivery_id: str) -> int | None:
+        """End of the last RELEASED change-tracking window before this delivery.
+
+        Only released deliveries count: if the predecessor is itself held, the successor must be
+        held too, otherwise a hold would silently let later data skip over a gap.
+        """
+        mine = (business_date or date.min, delivery_id)
+        rows = [r for rs in self.by_delivery.values() for r in rs
+                if r["source"] == source and r["status"] in RELEASED and r.get("claimed_to_version") is not None
+                and (r["business_date"] or date.min, r["delivery_id"]) < mine]
+        if not rows:
+            return None
+        return max(rows, key=lambda r: (r["business_date"] or date.min, r["delivery_id"]))["claimed_to_version"]
+
+
+WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+
+
 def expected_dates(cadence: str, start: date, end: date) -> list[date]:
-    days = (start + timedelta(n) for n in range((end - start).days + 1))
+    """Which business dates should have a file. The expected-file calendar (A8, D12)."""
+    days = [start + timedelta(n) for n in range((end - start).days + 1)]
+    if cadence == "daily":
+        return days
     if cadence == "business_days":
         return [d for d in days if d.weekday() < 5]
-    if cadence == "fridays":
-        return [d for d in days if d.weekday() == 4]
+    if cadence.startswith("weekly:"):
+        wd = WEEKDAYS.index(cadence.split(":", 1)[1])
+        return [d for d in days if d.weekday() == wd]
     if cadence == "month_end":
         return [d for d in days if (d + timedelta(1)).month != d.month]
     raise ValueError(f"unknown cadence {cadence}")
 
 
+def feed_dir(root: Path, c: Contract) -> Path:
+    """Where this feed lands: root / volume / path. Mirrors /Volumes/CATALOG/landing/VOLUME/PATH."""
+    return root / c.volume / (c.path or c.source)
+
+
+# Files that belong next to data files and are handled separately, or that are still being written.
+SIDE_FILES = (".ctl", ".tmp", ".part", ".crc")
+
+
 def list_files(root: Path, c: Contract) -> list[Path]:
-    glob = get_source(c.source).glob
-    base = root / c.source
+    base = feed_dir(root, c)
     if not base.exists():
         return []
-    files = [p for p in base.rglob("*") if p.is_file() and fnmatch.fnmatch(p.name, glob)]
+    files = [p for p in base.rglob("*") if p.is_file() and fnmatch.fnmatch(p.name, c.glob)]
     return sorted(files, key=lambda p: (p.parts[-4:-1], p.name))
+
+
+def find_unregistered(root: Path, contracts: dict[str, Contract]) -> list[dict]:
+    """Things on the landing zone that no registry entry accounts for.
+
+    UNREGISTERED_FEED  a dated folder under a volume that no feed points at (a new family member,
+                       a typo, a new upstream). Never ingested; a human onboards it via a PR.
+    UNMATCHED_FILE     a file inside a registered feed's folder that its glob does not match
+                       (the sender started compressing to .gz, or changed the extension). Silently
+                       ignored by ingestion, so it must be reported or data quietly stops flowing.
+    """
+    by_dir = {(c.volume, c.path or c.source): c for c in contracts.values()}
+    out: dict[tuple, dict] = {}
+    for vol in {c.volume for c in contracts.values()}:
+        base = root / vol
+        if not base.exists():
+            continue
+        for p in sorted(base.rglob("*")):
+            if not p.is_file() or p.name.startswith(("_", ".")) or p.name.endswith(SIDE_FILES):
+                continue
+            if business_date_from_path(p) is None:
+                continue
+            feed_path = "/".join(p.parent.relative_to(base).parts[:-3])
+            c = by_dir.get((vol, feed_path))
+            if c is None:
+                top = feed_path.split("/")[0]
+                hint = next((x.family for x in contracts.values()
+                             if x.family and (x.path or x.source).split("/")[0] == top), None)
+                key = ("UNREGISTERED_FEED", vol, feed_path)
+                row = out.setdefault(key, {"kind": key[0], "volume": vol, "feed_path": feed_path,
+                                           "family_hint": hint, "files": 0, "example": p.name})
+            elif not fnmatch.fnmatch(p.name, c.glob):
+                key = ("UNMATCHED_FILE", vol, feed_path)
+                row = out.setdefault(key, {"kind": key[0], "volume": vol, "feed_path": feed_path,
+                                           "family_hint": c.family, "files": 0, "example": p.name})
+            else:
+                continue
+            row["files"] += 1
+    return list(out.values())
 
 
 def _event(fields: dict, now, run_id, event_type="EVALUATED", actor="control") -> dict:
@@ -117,6 +185,8 @@ def _record(f, c: Contract, res, now, run_id, prior: dict | None) -> dict:
         "evidence_level": res.evidence_level, "contract_version": c.version,
         "claimed_records": f.claim.record_count if f.claim else None,
         "claimed_amount": f.claim.amount if f.claim else None,
+        "claimed_from_version": f.claim.from_version if f.claim else None,
+        "claimed_to_version": f.claim.to_version if f.claim else None,
         "measured_records": f.rows, "measured_amount": f.amount,
         "status": res.status, "reason": reason, "duplicate_of": res.duplicate_of,
         "first_seen_ts": prior["first_seen_ts"] if prior else now,
@@ -161,7 +231,7 @@ def reconcile(known: KnownState, contracts: dict[str, Contract], now, run_id) ->
 def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contract] | None = None,
                      now: datetime | None = None, run_id: str = "local",
                      calendar_from: date | None = None, calendar_to: date | None = None,
-                     verify_all: bool = False):
+                     verify_all: bool = False, only: set[str] | None = None, inspector=None):
     """Returns (events, missing). Persist only events with changed=True.
 
     Default mode skips settled files whose size and modification time are unchanged. That is a
@@ -169,9 +239,12 @@ def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contrac
     verify_all=True re-hashes every file and is the guarantee; schedule it (weekly job).
     """
     contracts = contracts or CONTRACTS
+    inspect = inspector or inspect_file          # inspect(path, contract) -> Facts; Spark for large feeds
     now = now or datetime.now(timezone.utc)
     records: list[dict] = []
     for c in contracts.values():
+        if only is not None and c.source not in only:
+            continue
         for path in list_files(root, c):
             did = path.relative_to(root).as_posix()
             st = path.stat()
@@ -180,7 +253,7 @@ def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contrac
             if not verify_all and any(r["status"] in TERMINAL and r["size_bytes"] == st.st_size
                                       and r["modified_epoch_ms"] == mtime_ms for r in prior_rows):
                 continue  # settled and metadata unchanged: no re-read, no re-hash
-            f = inspect_file(path, c)
+            f = inspect(path, c)
             f.delivery_id = did
             prior = known.lookup(did, f.sha256)
             if prior and prior["status"] in OPERATOR_DECIDED:
@@ -190,6 +263,8 @@ def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contrac
                 other_versions={r["sha256"] for r in prior_rows if r["sha256"] != f.sha256},
                 earlier_holder=known.earlier_holder(c.source, f.sha256, did, first_seen),
                 history_rows=known.history_before(c.source, f.business_date, did),
+                prev_to_version=(known.prev_to_version(c.source, f.business_date, did)
+                                 if c.completeness_mode == CT_SEQUENCE else None),
             )
             rec = _record(f, c, evaluate(f, c, ctx), now, run_id, prior)
             known.add({k: v for k, v in rec.items() if k != "changed"})
@@ -204,6 +279,8 @@ def evaluate_landing(root: Path, known: KnownState, contracts: dict[str, Contrac
     if all_dates:
         lo, hi = calendar_from or min(all_dates), calendar_to or max(all_dates)
         for c in contracts.values():
+            if only is not None and c.source not in only:
+                continue
             for d in expected_dates(c.cadence, lo, hi):
                 if d not in arrived.get(c.source, set()):
                     missing.append({"source": c.source, "expected_date": d})
@@ -223,4 +300,5 @@ def gate_versions(known: KnownState) -> set[tuple]:
             if r["status"] in RELEASED and r["delivery_id"] not in blocked}
 
 
-__all__ = ["KnownState", "evaluate_landing", "expected_dates", "gate_versions", "list_files", "reconcile"]
+__all__ = ["KnownState", "evaluate_landing", "expected_dates", "feed_dir", "find_unregistered",
+           "gate_versions", "list_files", "reconcile"]

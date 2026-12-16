@@ -4,8 +4,9 @@
 
 DROP TABLE IF EXISTS billflow_dev.bronze.fundhouse_txn;
 DROP TABLE IF EXISTS billflow_dev.bronze.orders_txn;
-DROP TABLE IF EXISTS billflow_dev.bronze.positions_txn;
-DROP TABLE IF EXISTS billflow_dev.bronze.legacy_txn;
+DROP TABLE IF EXISTS billflow_dev.bronze.posfeed;
+DROP TABLE IF EXISTS billflow_dev.bronze.legacy_acct_master;
+-- registry feeds you ingested later: one bronze table per registry `table`, drop those too
 DROP TABLE IF EXISTS billflow_dev.ops.file_events;
 DROP TABLE IF EXISTS billflow_dev.ops.missing_files;
 -- Step 4 originally used ops.file_manifest and ops.file_status_history. If you created them, drop them:
@@ -17,3 +18,4 @@ DROP VIEW IF EXISTS billflow_dev.ops.v_files_needing_action;
 -- Python cell (not SQL):
 -- dbutils.fs.rm("/Volumes/billflow_dev/ops/checkpoints/bronze", True)
 -- dbutils.fs.rm("/Volumes/billflow_dev/landing/files", True)
+-- dbutils.fs.rm("/Volumes/billflow_dev/landing/s3files", True)

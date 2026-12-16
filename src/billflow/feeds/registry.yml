@@ -1,0 +1,136 @@
+# BillFlow feed registry: ONE entry per upstream feed. Everything else is driven from here:
+# bronze ingestion, file control, the synthetic generator, orchestration and the tests.
+# Onboarding a feed = one reviewed pull request that adds an entry (see docs/STEP4_FILE_CONTROL.md).
+#
+# Feed names are neutral on purpose. Real systems and vendors are mapped to these in your head,
+# never in the repo:
+#   fundhouse, fundhouse_monthly  asset-manager trade positions, CSV with a .ctl control file
+#   posfeed_1 .. posfeed_5        a family of daily position feeds, header (date) and footer (count)
+#   legacy_*                      change-tracked tables extracted to parquet by the legacy platform
+#   orders, opsmonthly            JSON feeds that arrive with no control or audit information
+#
+# Landing: every feed lands in a Unity Catalog volume, so one path style (/Volumes/...) works for
+# both. kind=managed is a Databricks-managed volume; kind=external is an external volume over an
+# S3 external location (data stays in your bucket: lifecycle rules, replication, S3 checksums).
+
+version: 1
+
+defaults:
+  version: "1"
+
+feeds:
+  - name: fundhouse
+    description: Daily trade positions from an asset manager. CSV with a sidecar control file.
+    landing: {kind: managed, volume: files}
+    format: delimited
+    delimiter: ","
+    glob: "*.csv"
+    cadence: business_days
+    size: {class: large, typical_mb: 3000, max_mb: 5000}
+    completeness: SIDECAR
+    amount_column: amount
+    columns: [txn_id, client_id, account_number, fund_code, trade_date, settle_date, txn_type, units, nav, amount, currency]
+    type_checks: {units: decimal, nav: decimal, amount: decimal, trade_date: date, settle_date: date}
+    synthetic: {kind: fundhouse, rows: 200}
+
+  - name: fundhouse_monthly
+    description: Month-end version of the same asset-manager feed. Same contract, different cadence.
+    landing: {kind: managed, volume: files}
+    format: delimited
+    delimiter: ","
+    glob: "*.csv"
+    cadence: month_end
+    size: {class: large, typical_mb: 3000, max_mb: 5000}
+    completeness: SIDECAR
+    amount_column: amount
+    columns: [txn_id, client_id, account_number, fund_code, trade_date, settle_date, txn_type, units, nav, amount, currency]
+    type_checks: {units: decimal, nav: decimal, amount: decimal, trade_date: date, settle_date: date}
+    synthetic: {kind: fundhouse, rows: 600}
+
+  - name: orders
+    description: Daily order feed as JSON lines, delivered to S3 with no control information.
+    landing: {kind: external, volume: s3files}
+    format: json
+    glob: "*.json"
+    cadence: business_days
+    size: {class: small, typical_mb: 50, max_mb: 200}
+    completeness: NONE
+    amount_column: commission
+    discovery: file_events
+    # `venue` is NOT listed: it appears mid-month in the synthetic feed and is an unapproved column.
+    columns: [order_id, client_id, order_ts, instrument_id, side, quantity, price, commission, meta]
+    type_checks: {quantity: int, price: number, commission: number}
+    synthetic: {kind: orders, rows: 100}
+
+  - name: opsmonthly
+    description: Monthly operations adjustments as JSON. No control file, no audit information.
+    landing: {kind: external, volume: s3files}
+    format: json
+    glob: "*.json"
+    cadence: month_end
+    size: {class: small, typical_mb: 5, max_mb: 50}
+    completeness: NONE
+    amount_column: amount
+    date_column: period          # the only evidence we have: every row must belong to the folder's month
+    date_grain: month
+    min_history: 3
+    columns: [period, cost_center, item, amount]
+    type_checks: {amount: number}
+    synthetic: {kind: opsmonthly, rows: 40}
+
+families:
+  # A family of position feeds. The list can grow: add a number, the whole platform follows.
+  # A folder for member 6 that is NOT listed here is reported as UNREGISTERED and never ingested.
+  posfeed:
+    name_template: "posfeed_{n}"
+    members: [1, 2, 3, 4, 5]
+    template:
+      description: Daily positions as text. First record carries the date, last record the count.
+      landing: {kind: managed, volume: files}
+      format: delimited
+      delimiter: "|"
+      glob: "*.txt"
+      table: posfeed            # all members append to ONE bronze table, tagged by _source
+      cadence: business_days
+      size: {class: large, typical_mb: 2000, max_mb: 5000}
+      completeness: HEADER_FOOTER
+      layout: {kind: header_footer, header_tag: H, footer_tag: T, header_date_index: 1, footer_count_index: 1}
+      amount_column: market_value
+      columns: [client_id, account_number, instrument_id, quantity, market_value, currency]
+      type_checks: {quantity: int, market_value: decimal}
+      synthetic: {kind: posfeed, rows: 60}
+
+  # Change-tracked legacy tables extracted to parquet. Fifty of these is normal: each is one line.
+  legacy:
+    name_template: "legacy_{tbl}"
+    members:
+      - {tbl: acct_master, cadence: daily}
+      - {tbl: client_master, cadence: daily}
+      - {tbl: txn_adjust, cadence: daily}
+      - {tbl: fee_schedule, cadence: "weekly:FRI"}
+      - {tbl: product_ref, cadence: "weekly:FRI"}
+      - {tbl: billing_cal, cadence: month_end}
+      - {tbl: invoice_hist, cadence: month_end}
+      - {tbl: rate_card, cadence: month_end}
+    template:
+      description: Change-tracked table extract. The marker carries the change-version window.
+      landing: {kind: external, volume: s3files, path: "legacy/{tbl}"}
+      format: parquet
+      glob: "*.parquet"
+      table: "{name}"
+      size: {class: small, typical_mb: 20, max_mb: 500}
+      completeness: CT_SEQUENCE
+      version_column: sys_change_version
+      anomaly_check: false       # change volume legitimately swings from zero to a lot
+      discovery: file_events
+      amount_column: amount
+      columns: [row_id, client_id, attr, amount, op, sys_change_version, updated_at]
+      parquet_types:
+        row_id: string
+        client_id: string
+        attr: string
+        amount: "decimal128(18, 2)"
+        op: string
+        sys_change_version: int64
+        updated_at: "timestamp[us, tz=UTC]"
+      synthetic: {kind: ct_parquet, rows: 20}
