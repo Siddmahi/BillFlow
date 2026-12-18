@@ -1,10 +1,13 @@
 # BillFlow
 
-A synthetic fund-billing lakehouse on Databricks. Upstream systems send daily, weekly and monthly feeds (csv, json, pipe-delimited txt, parquet) into an S3 landing zone. Databricks ingests them with Auto Loader, builds bronze, silver and gold tables in Unity Catalog, and produces two outputs: billed data in SQL tables and a fixed-width `.trn` billing file delivered to a third-party billing system.
+BillFlow is a synthetic financial billing lakehouse built to learn and demonstrate production-grade Data Engineering on AWS and Databricks. The target platform receives daily, weekly and monthly feeds (CSV, JSON, pipe-delimited TXT and Parquet), validates and ingests them, applies WINS/IMOS/Legacy-specific processing, and ultimately produces Silver/Gold billing data and a fixed-width `.trn` output. **Current repository status:** synthetic feeds, registry-driven ingestion, Bronze and file-control foundations exist; the WINS/IMOS/Legacy business processing, Silver/Gold transformations and `.trn` delivery are still planned.
 
 Everything here is invented. No employer code, schemas, names or data.
 
-- **Architecture and master checklist (A1 to D16):** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), living version in the [BillFlow architecture doc](https://claude.ai/artifact/NcW2eH27fDCMKnWHc9PvUj)
+- **Authoritative architecture and implementation contract:** [docs/BILLFLOW_MASTER_ARCHITECTURE.md](docs/BILLFLOW_MASTER_ARCHITECTURE.md) (v1.0).
+- **Repository implementation gap analysis:** [docs/IMPLEMENTATION_GAP_ANALYSIS.md](docs/IMPLEMENTATION_GAP_ANALYSIS.md).
+- **Databricks interview topic checklist:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is retained as a learning reference; it does not override the master specification.
+- Older design and Step 4 documents describe the existing ingestion prototype or earlier proposals. Where they differ from the master specification, the master specification is authoritative.
 
 ## Repo layout
 
