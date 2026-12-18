@@ -1,5 +1,7 @@
 # Step 4: file control layer (contracts, event log, gate)
 
+> **Important target-architecture clarification:** The current Step 4 implementation is an ingest-before-control prototype. The approved target is: completed delivery -> immutable raw archive of **every** received file -> validate the preserved raw copy -> accepted archive only for valid deliveries -> Auto Loader watches accepted archive only -> trusted Bronze. Invalid/empty/corrupt/duplicate/late/corrected deliveries remain preserved in raw archive with manifest state and validation evidence; they are never promoted to accepted archive or trusted Bronze. Quarantine may store a report and raw-archive pointer, not replace/delete the preserved bytes. See [BILLFLOW_MASTER_ARCHITECTURE.md](BILLFLOW_MASTER_ARCHITECTURE.md), section 5, and [IMPLEMENTATION_GAP_ANALYSIS.md](IMPLEMENTATION_GAP_ANALYSIS.md), section 5.1.
+
 > **Implementation note:** This document explains the current Step 4 file-control prototype. It includes legacy checks and an ingest-before-control flow that must be reconciled with the approved target architecture before extending it. [`BILLFLOW_MASTER_ARCHITECTURE.md`](BILLFLOW_MASTER_ARCHITECTURE.md) is authoritative; see [`IMPLEMENTATION_GAP_ANALYSIS.md`](IMPLEMENTATION_GAP_ANALYSIS.md).
 
 Topics: A4, A5, A6, A8, A12, B6, D5, D11, D12. Revised after design review (see "Design decisions").
