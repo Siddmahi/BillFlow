@@ -113,36 +113,77 @@ Do not treat the maximum observed sequence as proof of contiguous successful app
 
 ## 4. Common ingestion control plane
 
-Build reusable common components for feed registry, versioned schema contracts, delivery/file manifest, file-level validation, duplicate detection, immutable delivery history, ingestion engine(s), independent checkpoints per ingestion stream, Bronze persistence, ingestion event history, retry/failure classification and alerting.
+Build reusable common components for:
+1. Feed registry.
+2. Versioned schema contracts.
+3. Delivery/file manifest.
+4. Durable preservation of every received delivery.
+5. File-level validation.
+6. Duplicate detection.
+7. Immutable raw-delivery archive.
+8. Validated/accepted archive promotion.
+9. Ingestion engine(s).
+10. Independent checkpoints per ingestion stream.
+11. Bronze persistence.
+12. Ingestion event history.
+13. Retry/failure classification.
+14. Alerting.
 
-Separate common technical concerns from source-specific business processing. Adding a feed should primarily require metadata/configuration and, when necessary, a source-specific processing implementation—not a rewrite of the ingestion engine.
+Separate common technical concerns from source-specific business processing. Adding a feed should primarily require metadata/configuration and, when necessary, a source-specific processing implementation—not a rewrite of the common ingestion engine.
+
+**Non-negotiable preservation invariant:** every complete delivery received from upstream must be durably preserved byte-for-byte before validation can reject it or before the upstream sender is told it can delete its copy. Invalid, empty, corrupt, duplicate, late and corrected deliveries are all retained and traceable.
 
 ## 5. Landing and storage
 
 Use S3 as the primary cloud landing design and support Unity Catalog Volumes where appropriate.
 
-Logical zones: `landing/` for received deliveries, `archive/` for immutable original deliveries and retention, `quarantine/` for invalid/rejected files and evidence, and `operational/` for manifests/reports if needed.
+Use separate logical locations for receipt, preservation and ingestion eligibility:
+
+- **Landing/incoming:** transient receipt area where files first arrive.
+- **Raw archive:** immutable, byte-for-byte copy of every completed delivery, whether valid or invalid.
+- **Accepted archive:** immutable copy/object reference for deliveries that passed validation and are approved for trusted Bronze ingestion. Auto Loader watches only this location.
+- **Quarantine:** operational classification and evidence for rejected deliveries. It may reference the raw archive object rather than creating another copy; never move/delete the only preserved copy.
+- **Operational:** manifests and reports if needed.
 
 Illustrative logical layout:
 
-```text
-s3://billflow-data/
-  landing/
-    wins/business_date=YYYY-MM-DD/WINS_1/
-    wins/business_date=YYYY-MM-DD/WINS_2/
-    wins/business_date=YYYY-MM-DD/WINS_3/
-    imos/feed_name=IMOS_1/
-    legacy/table_name=customer/
-  archive/original-deliveries/
-  quarantine/invalid/
-  quarantine/processing-failures/
-  operational/manifests/
-  operational/reports/
-```
+    s3://billflow-data/
+      landing/incoming/<source>/<feed>/<arrival-id>/<original-file>
+      archive/raw/<source>/<feed>/<business-date>/<delivery-id>/<original-file>
+      archive/accepted/<source>/<feed>/<business-date>/<delivery-id>/<original-file>
+      quarantine/<source>/<feed>/<delivery-id>/validation-report.json
+      operational/manifests/
+      operational/reports/
 
-This is a logical proposal; confirm physical paths and naming contract during implementation design.
+The exact physical paths and naming contract must be confirmed during implementation design. The key architectural requirement is that raw archive and accepted archive are separate prefixes/buckets/locations with distinct access and lifecycle policies. Auto Loader must never watch the raw archive, incoming landing or quarantine location.
 
-Rules: original deliveries are immutable; corrections receive new delivery identities; never overwrite existing delivery bytes; business date is distinct from arrival date; file identity is distinct from delivery identity; preserve rejected bytes and validation evidence; maximum size is configured per feed; compute large-file checksums using chunked/streaming reads.
+### Mandatory delivery lifecycle
+
+1. Detect a delivery and assign a stable delivery_id (one ID per received delivery event, not per filename or content).
+2. Establish that the upstream object is complete before treating it as a delivery. Prefer a documented upstream completion protocol: upload to a temporary key and publish/rename a ready object, or publish a completion manifest/marker after the data object is complete. For S3 multipart uploads, process only after completion. Do not inspect/copy a file while upstream may still be writing it.
+3. Copy the completed object into its unique raw-archive key without transforming bytes. Record source key/version, raw archive URI, byte size, checksum and receipt metadata.
+4. Verify the archived object (at minimum size and checksum against the received object where available).
+5. Only after durable raw preservation is confirmed may validation begin and the sender be acknowledged that BillFlow has safely received the delivery.
+6. Validate the raw archived object, not a mutable landing path.
+7. If valid, publish/promote it to the separate accepted-archive location. Promotion must be idempotent and must not overwrite an earlier delivery.
+8. Auto Loader watches only accepted archive. Ingested Bronze rows retain delivery_id and archive URI lineage.
+9. If invalid, keep the raw archive untouched, store validation evidence and mark the delivery quarantined/rejected. Do not copy it to accepted archive and do not expose it to trusted Bronze.
+10. If raw archival fails, do not validate or promote. Keep the source delivery available, mark preservation as pending/failed, retry the archival operation and alert operations. Do not acknowledge successful receipt until durable preservation is verified.
+
+### Immutability and duplicate rules
+
+- Never overwrite or delete an existing raw-archive delivery object as part of normal processing.
+- Use unique delivery paths/IDs so two arrivals with the same filename are both preserved.
+- Enable S3 versioning and/or use unique immutable object keys; evaluate S3 Object Lock only if retention/compliance requirements justify it.
+- Preserve source object version/ETag where useful, but do not treat ETag as a universal content checksum.
+- Store a cryptographic checksum such as SHA-256 for content identity. Compute it using chunked/streaming reads for large files.
+- A duplicate-content arrival is still a received delivery and must be preserved and recorded; policy may prevent a second Bronze ingestion, but it must not erase the arrival evidence.
+- A corrected delivery always receives a new delivery ID and raw-archive object. Link it to the prior delivery and business scope; never replace the original bytes.
+- Business date is distinct from arrival date. File identity is distinct from delivery identity.
+- Maximum file size is configured per feed.
+- Retention and access policies must preserve rejected and superseded deliveries for the agreed audit period.
+
+The raw archive is the system of record for what upstream actually delivered. The accepted archive is an ingestion queue/eligibility zone, not the only archive.
 
 ## 6. File validation and quarantine
 
@@ -164,7 +205,7 @@ Design and document concrete schemas, keys, constraints, state transitions and i
 
 - `feed_registry`: feed identity, source system/type, format, processing mode/group, mandatory flag, schema contract, per-feed size limit, business-date rule, deadlines/poll interval, checkpoint path, Bronze/Silver targets and enabled flag.
 - `feed_schema_contracts`: feed, contract version, expected columns/types/nullability/required fields, compatibility policy, effective date and active status.
-- `delivery_manifest`: `delivery_id`, `feed_id`, original filename, landing path, checksum, size, business date, received timestamp, delivery version, schema contract version, validation status, ingestion status, superseded relationship and error details. Filenames are not stable primary identity.
+- `delivery_manifest`: `delivery_id`, `feed_id`, original filename, source landing key/version, raw archive URI, accepted archive URI (nullable until approved), checksum, size, business date, received timestamp, delivery version, schema contract version, preservation status, validation status, ingestion status, superseded relationship and error details. Filenames are not stable primary identity. Preserve the raw archive URI for every delivery, including rejected ones.
 - `file_validation_results`: delivery ID, validation rule, result, failure reason, contract version and validation timestamp.
 - `ingestion_events`: append-oriented operational history of discovery, validation, quarantine, ingestion, failure, retry and completion.
 - `processing_runs`: processing run ID, source/group/table type, processing scope, business date where applicable, normal/reprocess type, status, timestamps, attempt and reprocessing request.
@@ -179,7 +220,7 @@ Use stable IDs such as `feed_id`, `delivery_id`, `processing_run_id` and `reproc
 
 Delivery lifecycle and business processing lifecycle are separate state machines.
 
-Suggested delivery states: `DISCOVERED -> VALIDATING -> VALIDATED -> INGESTED -> CONSUMED`, with rejection/quarantine, duplicate and superseded outcomes. Define and enforce allowed transitions.
+Model preservation, validation and ingestion as distinct status dimensions so one status cannot hide whether bytes were safely retained. Suggested preservation states: `DISCOVERED -> PRESERVATION_PENDING -> PRESERVED`, with `PRESERVATION_FAILED` retry/escalation. Only after `PRESERVED` may validation start. Suggested validation states: `NOT_STARTED -> VALIDATING -> VALIDATED` or `REJECTED/QUARANTINED`. Only `VALIDATED` deliveries may be promoted to accepted archive. Ingestion states then progress through `NOT_INGESTED -> INGESTING -> INGESTED -> CONSUMED`, with retryable failures as appropriate. Duplicate and superseded are eligibility/business attributes, not reasons to delete or omit raw preservation. Define and enforce allowed transitions.
 
 Suggested WINS processing states: `WAITING -> READY -> PROCESSING -> VALIDATING -> PUBLISHING -> COMPLETED`, with `SLA_BREACHED`, `BLOCKED`, `FAILED`, `REPROCESS_REQUESTED` and `EOD_UNRESOLVED` outcomes as appropriate.
 
@@ -239,7 +280,7 @@ Do not automatically partition every table by date. Decide based on data volume,
 
 Automated tests must cover:
 
-- **File validation:** empty/header-only, corrupt, invalid schema/column/type, oversized, duplicate and corrected delivery.
+- **Preservation and file validation:** every received file (valid, invalid, empty, corrupt, duplicate, late and corrected) is preserved byte-for-byte with a unique delivery ID; raw archive checksum/size verification; archival failure blocks validation/promotion; empty/header-only, corrupt, invalid schema/column/type and oversized files are rejected; rejected files never appear in accepted archive or trusted Bronze; duplicate arrivals are retained even when ingestion is deduplicated; corrected delivery is a new immutable object and does not overwrite the original.
 - **WINS:** all feeds ready, missing/invalid feed, 2 PM breach, late arrival before EOD, EOD unresolved, corrected historical delivery, full-date rebuild, other dates unchanged, failed replacement preserving previous valid data.
 - **IMOS:** independent success/failure, one failure not blocking another, retry and historical reprocessing.
 - **Legacy CDC:** insert/update/delete, duplicate events, multiple changes per key, out-of-order events, sequence gaps, failed batch, watermark recovery and replay.
