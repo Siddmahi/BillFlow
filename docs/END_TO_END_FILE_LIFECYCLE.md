@@ -1,5 +1,7 @@
 # End to end: what happens to a file, and to the data already loaded
 
+> **Important target-architecture clarification:** The current Step 4 implementation is an ingest-before-control prototype. The approved target is: completed delivery -> immutable raw archive of **every** received file -> validate the preserved raw copy -> accepted archive only for valid deliveries -> Auto Loader watches accepted archive only -> trusted Bronze. Invalid/empty/corrupt/duplicate/late/corrected deliveries remain preserved in raw archive with manifest state and validation evidence; they are never promoted to accepted archive or trusted Bronze. Quarantine may store a report and raw-archive pointer, not replace/delete the preserved bytes. See [BILLFLOW_MASTER_ARCHITECTURE.md](BILLFLOW_MASTER_ARCHITECTURE.md), section 5, and [IMPLEMENTATION_GAP_ANALYSIS.md](IMPLEMENTATION_GAP_ANALYSIS.md), section 5.1.
+
 > **Implementation note:** This describes the existing Step 4 prototype, including its current ingest-before-control ordering. It is not the final trusted-Bronze design. The target validation/promotion boundary is defined in [`BILLFLOW_MASTER_ARCHITECTURE.md`](BILLFLOW_MASTER_ARCHITECTURE.md); see [`IMPLEMENTATION_GAP_ANALYSIS.md`](IMPLEMENTATION_GAP_ANALYSIS.md), section 5.1, before reusing this flow for new implementation.
 
 One running example. Feed `posfeed_1`, business date 2026-11-09. Upstream is automated and always sends the WHOLE file.
