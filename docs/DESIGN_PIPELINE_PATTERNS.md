@@ -108,12 +108,12 @@ If a member is superseded after the dataset ran (corrected resend), `dataset_run
 10. CT retention exceeded. (Full resnapshot via runbook.)
 11. Job runs twice for the same business date. (`dataset_runs` shows identical inputs, second run is a no-op.)
 
-## 7. Decisions I need from you
+## 7. Decisions (confirmed 2026-12-18)
 
-1. **Incomplete mandatory dataset at run time:** block the whole business date and alert (recommended), or process available members and mark the run partial?
-2. **Catch-up after `run_at`:** keep checking until a cutoff time (recommended, for example until end of day) or only run again at the next scheduled time?
-3. **Replica deletes:** apply deletes to the silver replica (exact mirror, recommended) or soft-delete with a flag?
-4. **Build order:** (a) readiness view and run log, then window_batch for WINS; (b) all_arrived for IMOS; (c) replica_apply for legacy; (d) dispatcher job and deadline check. Or start with the dispatcher first?
+1. Incomplete mandatory dataset at run time: **block the whole business date and alert**.
+2. Late member after `run_at`: **catch-up checks until an end-of-day cutoff**.
+3. Replica deletes: **applied, so silver is an exact mirror**.
+4. Build order: see [DESIGN_FAULTS_AND_REPROCESSING.md](DESIGN_FAULTS_AND_REPROCESSING.md), section 6.
 
 ## 8. What this does not change
 
