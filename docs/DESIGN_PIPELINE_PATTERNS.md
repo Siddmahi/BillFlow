@@ -1,5 +1,7 @@
 # Design: one ingestion layer, three processing patterns (proposal, no code yet)
 
+> **Status: superseded proposal.** This document records an earlier design exploration, not the current contract. Confirmed decisions are in [`BILLFLOW_MASTER_ARCHITECTURE.md`](BILLFLOW_MASTER_ARCHITECTURE.md): WINS uses the 2 PM readiness check with catch-up until EOD and full business-date rebuilds; IMOS feeds process independently; Legacy sends CDC Parquet with a monotonically increasing sequence per source table. Do not implement conflicting proposal details from this file. See [`IMPLEMENTATION_GAP_ANALYSIS.md`](IMPLEMENTATION_GAP_ANALYSIS.md).
+
 Status: PROPOSAL for confirmation. Nothing here is built. Feed names are synthetic stand-ins for the real systems (WINS-like position family, IMOS-like trade feeds, legacy SQL table replicas).
 
 ## 1. The key idea
