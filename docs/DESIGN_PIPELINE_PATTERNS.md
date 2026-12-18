@@ -71,16 +71,22 @@ What "all" means must be written down: a fixed member list per business date (a 
 
 ### 3.3 replica_apply (legacy SQL tables, exact replica in silver)
 
-No business transform. Silver is a mirror of the source table, kept current by applying change windows.
+**Change tracking is done by the legacy SQL system, not by Databricks.** It extracts the changes (or snapshots) to parquet and lands them in S3. Databricks never computes changes; it validates the delivery and applies it. No business transform.
 
-1. Each delivery is a CT window (`from_version`, `to_version`) with rows tagged insert, update or delete. Layer 1 already guarantees windows chain in order (SEQUENCE_BREAK otherwise).
-2. The handler applies **released windows in version order, stopping at the first gap**. A held or missing window blocks later windows for that table only; other tables continue.
-3. Apply = MERGE into the silver table on the primary key: take the latest change per key within the window, delete if the latest operation is delete, otherwise upsert.
-4. An **applied-window table** (`ops.applied_windows`, append-only: table, from, to, run, timestamp) is the watermark. Re-running is idempotent: a window already applied is skipped.
-5. Initial load: a full snapshot establishes the starting version; CT windows chain from it.
-6. If the source's change-tracking retention is exceeded (a gap that can no longer be filled), the table needs a **full resnapshot**: a runbook step, not an automatic one.
+What Databricks needs from the extract (a contract to agree with the legacy team):
+- **An operation indicator per row** (insert, update, delete), otherwise deletes cannot be mirrored. If the extract cannot provide it, deletes need another route, for example periodic full snapshots.
+- **Ordering evidence**: a version or timestamp column per row, so the latest change per key wins.
+- **Delivery evidence**: ideally a marker carrying the window or batch id and a row count, so a missing delivery is detectable. If the extract provides only the data file, completeness falls back to the expected-file calendar plus the file's own checks.
 
-Cadence differs per table (daily, weekly, monthly) and each table is independent, so no cross-table readiness is required.
+Flow:
+1. Control checks each delivery as usual (empty file is a failure; schema, types and count checks apply; sequence check only to the extent the extract carries window evidence).
+2. The handler applies **released deliveries in order, stopping at the first gap or held delivery** for that table. Other tables continue.
+3. Apply = MERGE into the silver table on the primary key: latest change per key in the delivery, delete if the latest operation is delete, otherwise upsert.
+4. An **applied-delivery table** (`ops.applied_deliveries`, append-only: table, delivery, run, timestamp) is the watermark; re-running is idempotent.
+5. Initial state comes from a full snapshot delivery.
+6. If deliveries were lost beyond recovery, the legacy side sends a **full resnapshot**: a runbook step.
+
+Cadence differs per table (daily, weekly, monthly). Tables are independent, so no cross-table readiness is needed.
 
 ## 4. The three pieces that make layer 2 safe
 
@@ -102,10 +108,10 @@ If a member is superseded after the dataset ran (corrected resend), `dataset_run
 4. A corrected WINS file arrives after the 14:00 run. (Superseded, `needs_rerun`, replace that business date.)
 5. IMOS feeds arrive over the night, the last at 03:10. (Triggered on completion, no clock.)
 6. One IMOS feed is late for three days. (Dataset blocked for those dates, each with its own alert; later dates can be ready independently.)
-7. Legacy table delivery 5 is missing. (Deliveries 6, 7 held; that table stops advancing; other tables continue.)
-8. Legacy window replayed. (Overlap = SEQUENCE_BREAK, never applied twice.)
-9. A delete arrives in a CT window. (Applied as a delete in the replica.)
-10. CT retention exceeded. (Full resnapshot via runbook.)
+7. Legacy table delivery 5 is missing. (Deliveries 6, 7 held if the extract carries sequence evidence; otherwise caught by the expected-file calendar. That table stops advancing; other tables continue.)
+8. Legacy delivery replayed. (Detected by hash or sequence evidence; never applied twice because of the applied-delivery watermark.)
+9. A delete arrives. (Applied as a delete in the replica, needs the operation column.)
+10. Deliveries lost beyond recovery. (Full resnapshot from the legacy side.)
 11. Job runs twice for the same business date. (`dataset_runs` shows identical inputs, second run is a no-op.)
 
 ## 7. Decisions (confirmed 2026-12-18)

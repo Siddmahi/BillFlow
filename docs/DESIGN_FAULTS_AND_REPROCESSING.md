@@ -15,7 +15,7 @@ Both reduce to the same three things: **version linking** (this file replaces th
 
 | Fault | Detected by | Verdict | Notes |
 | --- | --- | --- | --- |
-| Zero-byte or no records | size 0, row count 0, footer count 0 | `EMPTY_FILE` (new) | Per feed `allow_empty`: **false** for mandatory daily feeds (WINS), **true** for CT heartbeat windows. A legitimately empty delivery must still carry its evidence (marker with window, footer `T\|0`) |
+| Zero-byte or no records (header-only, footer `T\|0`, zero-row parquet) | size 0, row count 0 | `EMPTY_FILE` (new) | **Decided: an empty file is a failure for EVERY feed**, no per-feed exception. A genuine "nothing changed" day is handled by an operator releasing it with a logged reason (RELEASED_MANUAL), not by a config switch |
 | Invalid column (renamed, removed, added, reordered) | contract compare | SCHEMA_VIOLATION | Already built |
 | Type mismatch / corrupted values | bad-value rate over threshold; unparseable lines | SCHEMA_VIOLATION or INCOMPLETE | A few bad VALUES are rows (silver quarantine); more than the threshold means the column changed type (file). Already built |
 | Oversized | file larger than `max_mb`, a field longer than `max_length`, or a row count far above history | `OVERSIZED` (new) | Hold before it can hurt anything. Field length needs a per-column limit in the contract. Volume spike already surfaces as ANOMALY |
@@ -61,14 +61,14 @@ Things that must be decided or guarded:
 - **Downstream already consumed it.** If gold billing already ran and invoiced on the old numbers, a silent replace is wrong. Silver replacement is automatic; anything past it needs a **period lock** and reversal entries (billing step). Until built, `strict` plus approval is the safety.
 - **Late dates after a rerun.** Rebuilding 10 Dec must not change 11 Dec. True by construction if every table is date-scoped.
 - **Different members changed.** Resend of one WINS member still rebuilds the whole date from all current members (a position set is not additive per member).
-- **Replica (legacy CT) datasets** have no "date" to reload: state is the cumulative result of ordered windows. Corrections come either as a corrective window (normal path) or a **full resnapshot** of that table. A replayed old window is SEQUENCE_BREAK. Say this explicitly in an interview: not every dataset can be reprocessed by date.
+- **Legacy replica datasets** have no "date" to reload: silver is the cumulative result of ordered change files. Change tracking itself is done by the legacy SQL system, not in Databricks; Databricks only receives the parquet extract and applies it. Corrections come as a corrected change file or a **full resnapshot** from the legacy side. Say this explicitly in an interview: not every dataset can be reprocessed by date.
 
 ## 5. New objects and fields
 
 | Object | Purpose |
 | --- | --- |
 | Statuses `EMPTY_FILE`, `OVERSIZED`, `RESEND_PENDING_APPROVAL` | New verdicts |
-| Registry per feed: `allow_empty`, `max_length` per column, `resend_policy` (`snapshot`, `delta`, `strict`) | Business decisions in config |
+| Registry per feed: `max_length` per column, `resend_policy` (`snapshot`, `delta`, `strict`) | Business decisions in config |
 | Event column `replaces` (delivery id + sha) | Version linking |
 | `ops.dataset_runs` (append-only) | What each run consumed, for idempotency and `needs_rerun` |
 | `ops.v_dataset_readiness` | Ready, missing, held, `needs_rerun`, per dataset and date |
@@ -87,7 +87,7 @@ Reasoning: step 1 plus 2 gives you complete answers to both of your scenarios on
 
 ## 7. Scenarios to rehearse
 
-1. Empty file arrives for a mandatory daily feed. (EMPTY_FILE, hold, alert. For a CT heartbeat window with evidence: accepted.)
+1. Empty file arrives, any feed. (EMPTY_FILE, hold, alert. A real no-change day: operator release with a reason.)
 2. File with a renamed column. (SCHEMA_VIOLATION, upstream resends.)
 3. 30% of a numeric column is text. (Type change, file held.) 0.5%? (Rows; silver quarantines.)
 4. A field is 10x the declared length. (OVERSIZED.)
