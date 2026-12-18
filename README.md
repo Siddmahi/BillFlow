@@ -117,3 +117,5 @@ Exercises (write down what you expect before you run each):
 - [STEP4B_FEED_REGISTRY.md](docs/STEP4B_FEED_REGISTRY.md): registry, completeness modes, families
 - [STEP4C_LARGE_FILES_AND_FLEET.md](docs/STEP4C_LARGE_FILES_AND_FLEET.md): Spark inspector, fan-out job, settle window
 - [INGESTION_STUDY_GUIDE.md](docs/INGESTION_STUDY_GUIDE.md): interview study guide with gap audit
+- [END_TO_END_FILE_LIFECYCLE.md](docs/END_TO_END_FILE_LIFECYCLE.md): one file, every scenario, what happens to existing data
+- [INTERVIEW_QUESTION_BANK_INGESTION.md](docs/INTERVIEW_QUESTION_BANK_INGESTION.md): architecture plus interviewer question bank
