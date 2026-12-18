@@ -1,5 +1,7 @@
 # Design: bad files, corrected resends, and reprocessing one business date (proposal, no code yet)
 
+> **Status: superseded proposal.** Use [`BILLFLOW_MASTER_ARCHITECTURE.md`](BILLFLOW_MASTER_ARCHITECTURE.md) as the current authority for validation, corrected delivery, supersession, reprocessing and Legacy CDC semantics. This earlier proposal is retained for historical context only. See [`IMPLEMENTATION_GAP_ANALYSIS.md`](IMPLEMENTATION_GAP_ANALYSIS.md) for conflicts with the current code.
+
 Builds on [DESIGN_PIPELINE_PATTERNS.md](DESIGN_PIPELINE_PATTERNS.md). Upstreams are automated and always resend the WHOLE file.
 
 ## 1. Two scenarios, one mechanism
