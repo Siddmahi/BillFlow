@@ -81,9 +81,15 @@ Current flow in `END_TO_END_FILE_LIFECYCLE.md` and `STEP4_FILE_CONTROL.md` is:
 
 That makes Bronze a raw, untrusted evidence layer and prevents unreleased records from reaching Silver through `v_released_files`. However, the approved v1.0 specification says invalid deliveries must not be promoted into **trusted Bronze**.
 
-**Recommended resolution:** make the trust boundary explicit. Keep immutable original bytes in landing/archive; run delivery validation and manifest state first; only validated/accepted deliveries are made available to the Auto Loader trusted-Bronze stream. Rejected deliveries remain in quarantine/evidence storage. One practical implementation is a validated/accepted landing prefix populated without mutating the original object, with Auto Loader consuming only that accepted prefix. Evaluate the extra object-copy/storage cost and idempotency before selecting the exact mechanism.
+**Approved target resolution:** use three distinct storage stages and preserve every delivery.
 
-Do not silently call the existing Bronze table trusted while it contains rejected source rows. If retaining the current ingest-first approach is chosen, explicitly introduce a separately named untrusted/raw-ingress layer and only promote accepted records to trusted Bronze. This is a material design decision to document before code changes.
+1. **Incoming landing:** receive the upstream object and establish that the upload is complete using an agreed completion protocol.
+2. **Immutable raw archive:** assign a unique delivery ID and copy every completed delivery byte-for-byte to a unique raw-archive key before validation. This includes valid, invalid, empty, corrupt, duplicate, late and corrected deliveries. Verify size/checksum and record the source object version and raw archive URI. Never overwrite or delete this preserved object as part of normal processing.
+3. **Accepted archive:** after validation succeeds, publish a separate immutable accepted copy/object under a different prefix. Auto Loader watches only this accepted prefix. Rejected deliveries remain preserved in raw archive, with quarantine status and validation evidence; they are never promoted to accepted archive or trusted Bronze.
+
+The quarantine area may store a validation report and a pointer to the raw archive rather than duplicating the file. If raw archival fails, validation and promotion are blocked, the source is retained, and archival is retried/escalated. Do not acknowledge successful receipt to upstream until durable preservation is confirmed.
+
+Do not silently call the existing Bronze table trusted while it contains rejected source rows. The raw archive is the audit/replay record of what upstream sent; the accepted archive is the ingestion eligibility zone.
 
 ### 5.2 Existing Legacy CT_SEQUENCE logic is not the agreed CDC apply contract
 
