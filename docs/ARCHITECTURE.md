@@ -1,5 +1,7 @@
 # BillFlow architecture and Databricks DE master checklist
 
+> **Authority note:** This file is retained as a Databricks/Data Engineer interview-topic checklist and historical target overview. The approved target architecture is now [`BILLFLOW_MASTER_ARCHITECTURE.md`](BILLFLOW_MASTER_ARCHITECTURE.md). If any architecture, source semantics or implementation sequencing in this checklist conflicts with the master specification, the master specification wins. See [`IMPLEMENTATION_GAP_ANALYSIS.md`](IMPLEMENTATION_GAP_ANALYSIS.md) for the current repository assessment.
+
 Living version: [BillFlow architecture doc](https://claude.ai/artifact/NcW2eH27fDCMKnWHc9PvUj) · last synced 2026-12-14
 
 ## How to use this doc
