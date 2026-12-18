@@ -1,5 +1,7 @@
 # End to end: what happens to a file, and to the data already loaded
 
+> **Implementation note:** This describes the existing Step 4 prototype, including its current ingest-before-control ordering. It is not the final trusted-Bronze design. The target validation/promotion boundary is defined in [`BILLFLOW_MASTER_ARCHITECTURE.md`](BILLFLOW_MASTER_ARCHITECTURE.md); see [`IMPLEMENTATION_GAP_ANALYSIS.md`](IMPLEMENTATION_GAP_ANALYSIS.md), section 5.1, before reusing this flow for new implementation.
+
 One running example. Feed `posfeed_1`, business date 2026-11-09. Upstream is automated and always sends the WHOLE file.
 
 ## 1. The pipeline, in order
