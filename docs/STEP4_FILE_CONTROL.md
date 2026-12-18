@@ -1,5 +1,7 @@
 # Step 4: file control layer (contracts, event log, gate)
 
+> **Implementation note:** This document explains the current Step 4 file-control prototype. It includes legacy checks and an ingest-before-control flow that must be reconciled with the approved target architecture before extending it. [`BILLFLOW_MASTER_ARCHITECTURE.md`](BILLFLOW_MASTER_ARCHITECTURE.md) is authoritative; see [`IMPLEMENTATION_GAP_ANALYSIS.md`](IMPLEMENTATION_GAP_ANALYSIS.md).
+
 Topics: A4, A5, A6, A8, A12, B6, D5, D11, D12. Revised after design review (see "Design decisions").
 
 ## What file control is, and is not
